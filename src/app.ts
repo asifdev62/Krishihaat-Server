@@ -2,6 +2,7 @@ import cors, { type CorsOptions } from "cors";
 import express, { type Express } from "express";
 import { env } from "./config/env.js";
 import { errorHandler, notFoundHandler } from "./middleware/error-handler.js";
+import { apiRouter } from "./routes/index.js";
 
 type CorsError = Error & { status?: number };
 
@@ -35,6 +36,8 @@ export function createApp(): Express {
       service: "KrishiHaat API",
     });
   });
+
+  app.use("/api", apiRouter);
 
   app.use(notFoundHandler);
   app.use(errorHandler);
