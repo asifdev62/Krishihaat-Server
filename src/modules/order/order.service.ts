@@ -1,8 +1,14 @@
 import { randomUUID } from "node:crypto";
-import mongoose, { Types } from "mongoose";
+import mongoose, { Types, type QueryFilter } from "mongoose";
 import { BatchModel } from "../batch/batch.model.js";
 import { UserModel } from "../user/user.model.js";
-import { OrderModel, type OrderDocument } from "./order.model.js";
+import {
+  ORDER_STATUSES,
+  OrderModel,
+  type Order,
+  type OrderDocument,
+  type OrderStatus,
+} from "./order.model.js";
 
 export type OrderServiceErrorCode =
   | "BATCH_INVALID_ID"
@@ -41,6 +47,10 @@ export interface CreateOrderInput {
   deliveryAddress: string;
   deliveryDistrict: string;
   quantityKg: number;
+}
+
+export interface GetMyOrdersFilters {
+  status?: OrderStatus;
 }
 
 interface BuyerLookupRecord {
@@ -349,6 +359,77 @@ export async function createOrder(
 
     await order.save();
     return order;
+  } catch (error) {
+    throw normalizeOrderError(error);
+  }
+}
+
+function isOrderStatus(value: unknown): value is OrderStatus {
+  return (
+    typeof value === "string" &&
+    (ORDER_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+export async function getMyOrders(
+  authenticatedUserId: Types.ObjectId | string,
+  filters: GetMyOrdersFilters = {}
+): Promise<OrderDocument[]> {
+  const buyerUserId = parseObjectId(
+    authenticatedUserId,
+    "USER_INVALID_ID",
+    "Invalid user ID."
+  );
+
+  const rawFilters: unknown = filters;
+  if (!isRecord(rawFilters)) {
+    throw new OrderServiceError(
+      "ORDER_VALIDATION_ERROR",
+      "Invalid order filters."
+    );
+  }
+
+  let statusFilter: OrderStatus | undefined;
+  if (filters.status !== undefined) {
+    if (!isOrderStatus(filters.status)) {
+      throw new OrderServiceError(
+        "ORDER_VALIDATION_ERROR",
+        `Status filter must be one of: ${ORDER_STATUSES.join(", ")}.`
+      );
+    }
+
+    statusFilter = filters.status;
+  }
+
+  try {
+    const buyer = await UserModel.findById(buyerUserId)
+      .select({ _id: 1, email: 1 })
+      .lean<BuyerLookupRecord | null>();
+
+    if (!buyer) {
+      throw new OrderServiceError(
+        "USER_NOT_FOUND",
+        "Authenticated user not found."
+      );
+    }
+
+    const buyerEmail = getNonEmptyString(buyer.email)?.toLowerCase();
+    if (!buyerEmail) {
+      throw new OrderServiceError(
+        "ORDER_VALIDATION_ERROR",
+        "Buyer account is missing a valid email address."
+      );
+    }
+
+    // Scope strictly to the authenticated user's database email.
+    const query: QueryFilter<Order> = { buyerEmail };
+    if (statusFilter !== undefined) {
+      query.status = statusFilter;
+    }
+
+    return await OrderModel.find(query)
+      .sort({ createdAt: -1, _id: -1 })
+      .exec();
   } catch (error) {
     throw normalizeOrderError(error);
   }
