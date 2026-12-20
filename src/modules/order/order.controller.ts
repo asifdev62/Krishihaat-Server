@@ -1,0 +1,142 @@
+import type { NextFunction, Request, Response } from "express";
+import {
+  OrderServiceError,
+  createOrder as createOrderService,
+  type CreateOrderInput,
+  type OrderServiceErrorCode,
+} from "./order.service.js";
+
+const ORDER_ERROR_STATUS: Record<OrderServiceErrorCode, number> = {
+  BATCH_INVALID_ID: 400,
+  BATCH_NOT_FOUND: 404,
+  BATCH_NOT_OPEN: 409,
+  BATCH_HARVEST_PASSED: 409,
+  USER_INVALID_ID: 401,
+  USER_NOT_FOUND: 401,
+  ORDER_INSUFFICIENT_STOCK: 409,
+  ORDER_DUPLICATE_TRAN_ID: 409,
+  ORDER_VALIDATION_ERROR: 400,
+  ORDER_DATABASE_ERROR: 500,
+};
+
+class OrderHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "OrderHttpError";
+    this.status = status;
+  }
+}
+
+function toHttpError(error: unknown): OrderHttpError {
+  if (error instanceof OrderHttpError) {
+    return error;
+  }
+
+  if (error instanceof OrderServiceError) {
+    const status = ORDER_ERROR_STATUS[error.code] ?? 500;
+    const message =
+      status >= 500 ? "Internal server error." : error.message;
+
+    return new OrderHttpError(status, message);
+  }
+
+  // Never expose raw database errors, stack traces, or internal details.
+  return new OrderHttpError(500, "Internal server error.");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseRequiredString(value: unknown, fieldName: string): string {
+  if (typeof value !== "string") {
+    throw new OrderServiceError(
+      "ORDER_VALIDATION_ERROR",
+      `Field '${fieldName}' must be a non-empty string.`
+    );
+  }
+
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    throw new OrderServiceError(
+      "ORDER_VALIDATION_ERROR",
+      `Field '${fieldName}' is required.`
+    );
+  }
+
+  return trimmed;
+}
+
+function parseCreateOrderInput(body: unknown): CreateOrderInput {
+  if (!isRecord(body)) {
+    throw new OrderHttpError(400, "Invalid order data.");
+  }
+
+  const batchId = parseRequiredString(body.batchId, "batchId");
+
+  if (
+    typeof body.quantityKg !== "number" ||
+    !Number.isInteger(body.quantityKg) ||
+    body.quantityKg <= 0
+  ) {
+    throw new OrderServiceError(
+      "ORDER_VALIDATION_ERROR",
+      "Quantity (kg) must be a positive whole number."
+    );
+  }
+
+  const buyerPhone = parseRequiredString(body.buyerPhone, "buyerPhone");
+  const deliveryAddress = parseRequiredString(
+    body.deliveryAddress,
+    "deliveryAddress"
+  );
+  const deliveryDistrict = parseRequiredString(
+    body.deliveryDistrict,
+    "deliveryDistrict"
+  );
+
+  if (deliveryDistrict.length < 2) {
+    throw new OrderServiceError(
+      "ORDER_VALIDATION_ERROR",
+      "Delivery district must be at least 2 characters."
+    );
+  }
+
+  // Forward only client-owned checkout fields. Buyer identity, batch snapshot,
+  // pricing, totalAmount, tranId, status, and paymentStatus are ignored here
+  // and computed strictly by the service from authoritative DB records.
+  return {
+    batchId,
+    quantityKg: body.quantityKg,
+    buyerPhone,
+    deliveryAddress,
+    deliveryDistrict,
+  };
+}
+
+export async function createOrder(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const auth = req.auth;
+
+    if (!auth) {
+      throw new OrderHttpError(401, "Authentication is required.");
+    }
+
+    const input = parseCreateOrderInput(req.body);
+    const order = await createOrderService(auth.userId, input);
+
+    res.status(201).json({
+      success: true,
+      message: "Order created successfully.",
+      data: order,
+    });
+  } catch (error) {
+    next(toHttpError(error));
+  }
+}
