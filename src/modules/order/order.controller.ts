@@ -21,6 +21,8 @@ const ORDER_ERROR_STATUS: Record<OrderServiceErrorCode, number> = {
   ORDER_INSUFFICIENT_STOCK: 409,
   ORDER_DUPLICATE_TRAN_ID: 409,
   ORDER_VALIDATION_ERROR: 400,
+  ORDER_PAYMENT_CONFIGURATION_ERROR: 500,
+  ORDER_PAYMENT_INITIALIZATION_FAILED: 502,
   ORDER_DATABASE_ERROR: 500,
 };
 
@@ -162,12 +164,18 @@ export async function createOrder(
     }
 
     const input = parseCreateOrderInput(req.body);
-    const order = await createOrderService(auth.userId, input);
+    const { order, GatewayPageURL } = await createOrderService(
+      auth.userId,
+      input
+    );
 
     res.status(201).json({
       success: true,
       message: "Order created successfully.",
-      data: order,
+      data: {
+        order,
+        GatewayPageURL,
+      },
     });
   } catch (error) {
     next(toHttpError(error));

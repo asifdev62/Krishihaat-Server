@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import mongoose, { Types, type QueryFilter } from "mongoose";
+import { env } from "../../config/env.js";
 import { BatchModel } from "../batch/batch.model.js";
+import {
+  SSLCommerzError,
+  initiateSSLCommerzPayment,
+  type SSLCommerzInitResult,
+} from "../payment/sslcommerz.js";
 import { UserModel } from "../user/user.model.js";
 import {
   ORDER_STATUSES,
@@ -17,13 +23,14 @@ export type OrderServiceErrorCode =
   | "BATCH_HARVEST_PASSED"
   | "USER_INVALID_ID"
   | "USER_NOT_FOUND"
+  | "ORDER_INVALID_ID"
+  | "ORDER_NOT_FOUND"
   | "ORDER_INSUFFICIENT_STOCK"
   | "ORDER_DUPLICATE_TRAN_ID"
   | "ORDER_VALIDATION_ERROR"
-  | "ORDER_DATABASE_ERROR"
-  // Supports lookup errors such as "ORDER_INVALID_ID" and "ORDER_NOT_FOUND"
-  // without breaking existing exhaustive error-status maps in consumers.
-  | (string & {});
+  | "ORDER_PAYMENT_CONFIGURATION_ERROR"
+  | "ORDER_PAYMENT_INITIALIZATION_FAILED"
+  | "ORDER_DATABASE_ERROR";
 
 export class OrderServiceError extends Error {
   readonly code: OrderServiceErrorCode;
@@ -50,6 +57,11 @@ export interface CreateOrderInput {
   deliveryAddress: string;
   deliveryDistrict: string;
   quantityKg: number;
+}
+
+export interface CreateOrderResult {
+  order: OrderDocument;
+  GatewayPageURL: string;
 }
 
 export interface GetMyOrdersFilters {
@@ -239,7 +251,7 @@ function assertBatchOrderable(
 export async function createOrder(
   authenticatedUserId: Types.ObjectId | string,
   input: CreateOrderInput
-): Promise<OrderDocument> {
+): Promise<CreateOrderResult> {
   const buyerUserId = parseObjectId(
     authenticatedUserId,
     "USER_INVALID_ID",
@@ -364,7 +376,54 @@ export async function createOrder(
     });
 
     await order.save();
-    return order;
+
+    const successUrl = getNonEmptyString(env.sslcommerzSuccessUrl);
+    const failUrl = getNonEmptyString(env.sslcommerzFailUrl);
+    const cancelUrl = getNonEmptyString(env.sslcommerzCancelUrl);
+
+    if (!successUrl || !failUrl || !cancelUrl) {
+      throw new OrderServiceError(
+        "ORDER_PAYMENT_CONFIGURATION_ERROR",
+        "Payment callback URLs are not configured."
+      );
+    }
+
+    let payment: SSLCommerzInitResult;
+    try {
+      payment = await initiateSSLCommerzPayment({
+        total_amount: order.totalAmount,
+        currency: "BDT",
+        tran_id: order.tranId,
+        cus_name: order.buyerName,
+        cus_email: order.buyerEmail,
+        cus_phone: order.buyerPhone,
+        cus_add1: order.deliveryAddress,
+        success_url: successUrl,
+        fail_url: failUrl,
+        cancel_url: cancelUrl,
+      });
+    } catch (error) {
+      if (error instanceof SSLCommerzError) {
+        if (error.code === "SSLCOMMERZ_CONFIG_ERROR") {
+          throw new OrderServiceError(
+            "ORDER_PAYMENT_CONFIGURATION_ERROR",
+            "Payment service is not configured."
+          );
+        }
+
+        throw new OrderServiceError(
+          "ORDER_PAYMENT_INITIALIZATION_FAILED",
+          "Unable to initialize payment. Please try again."
+        );
+      }
+
+      throw error;
+    }
+
+    return {
+      order,
+      GatewayPageURL: payment.GatewayPageURL,
+    };
   } catch (error) {
     throw normalizeOrderError(error);
   }

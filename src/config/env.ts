@@ -18,6 +18,11 @@ function parsePort(value: string | undefined): number {
 
 const configuredOrigins = parseOrigins(process.env.CLIENT_URL);
 const betterAuthUrl = process.env.BETTER_AUTH_URL?.trim() ?? "";
+const sslcommerzSuccessUrl =
+  process.env.SSLCOMMERZ_SUCCESS_URL?.trim() ?? "";
+const sslcommerzFailUrl = process.env.SSLCOMMERZ_FAIL_URL?.trim() ?? "";
+const sslcommerzCancelUrl =
+  process.env.SSLCOMMERZ_CANCEL_URL?.trim() ?? "";
 
 function isValidHttpUrl(value: string): boolean {
   try {
@@ -36,6 +41,9 @@ export const env = {
       ? configuredOrigins
       : ["http://localhost:3000"],
   betterAuthUrl,
+  sslcommerzSuccessUrl,
+  sslcommerzFailUrl,
+  sslcommerzCancelUrl,
 } as const;
 
 export function validateEnvironment(): void {
@@ -51,5 +59,21 @@ export function validateEnvironment(): void {
 
   if (!isValidHttpUrl(env.betterAuthUrl)) {
     throw new Error("BETTER_AUTH_URL must be a valid HTTP or HTTPS URL.");
+  }
+
+  const sslcommerzCallbackUrls = [
+    ["SSLCOMMERZ_SUCCESS_URL", env.sslcommerzSuccessUrl],
+    ["SSLCOMMERZ_FAIL_URL", env.sslcommerzFailUrl],
+    ["SSLCOMMERZ_CANCEL_URL", env.sslcommerzCancelUrl],
+  ] as const;
+
+  for (const [name, url] of sslcommerzCallbackUrls) {
+    if (!url) {
+      throw new Error(`${name} is required in the environment.`);
+    }
+
+    if (!isValidHttpUrl(url)) {
+      throw new Error(`${name} must be a valid HTTP or HTTPS URL.`);
+    }
   }
 }
