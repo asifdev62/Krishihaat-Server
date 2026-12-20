@@ -1,0 +1,548 @@
+import mongoose, { Types, type QueryFilter } from "mongoose";
+import { CropModel } from "../crop/crop.model.js";
+import {
+  BATCH_STATUSES,
+  BatchModel,
+  type Batch,
+  type BatchDocument,
+  type BatchStatus,
+} from "./batch.model.js";
+
+export type BatchServiceErrorCode =
+  | "BATCH_INVALID_ID"
+  | "BATCH_NOT_FOUND"
+  | "CROP_INVALID_ID"
+  | "CROP_NOT_FOUND"
+  | "CROP_INACTIVE"
+  | "BATCH_NOT_OPEN"
+  | "BATCH_VALIDATION_ERROR"
+  | "BATCH_DATABASE_ERROR";
+
+export class BatchServiceError extends Error {
+  readonly code: BatchServiceErrorCode;
+  readonly fieldErrors?: Record<string, string>;
+
+  constructor(
+    code: BatchServiceErrorCode,
+    message: string,
+    fieldErrors?: Record<string, string>
+  ) {
+    super(message);
+    this.name = "BatchServiceError";
+    this.code = code;
+
+    if (fieldErrors) {
+      this.fieldErrors = fieldErrors;
+    }
+  }
+}
+
+export interface CreateBatchInput {
+  cropId: Types.ObjectId | string;
+  title: string;
+  description: string;
+  image: string;
+  district: string;
+  harvestDate: Date | string;
+  totalKg: number;
+  pricePerKg: number;
+  minOrderKg: number;
+  deliveryCharge: number;
+  operatorName: string;
+  operatorEmail: string;
+  farmName: string;
+}
+
+export interface UpdateBatchInput {
+  title?: string;
+  description?: string;
+  image?: string;
+  district?: string;
+  harvestDate?: Date | string;
+  totalKg?: number;
+  pricePerKg?: number;
+  minOrderKg?: number;
+  deliveryCharge?: number;
+}
+
+export const BATCH_SORT_OPTIONS = [
+  "price-asc",
+  "price-desc",
+  "harvest-soon",
+] as const;
+
+export type BatchSortOption = (typeof BATCH_SORT_OPTIONS)[number];
+
+export interface GetBatchesFilters {
+  search?: string;
+  category?: string;
+  district?: string;
+  status?: BatchStatus;
+  available?: boolean;
+  sort?: BatchSortOption;
+  page?: number;
+  limit?: number;
+}
+
+export interface PaginatedBatchesResult {
+  batches: BatchDocument[];
+  total: number;
+  page: number;
+  totalPages: number;
+  limit: number;
+}
+
+interface CropLookupRecord {
+  _id: Types.ObjectId;
+  name: string;
+  category: string;
+  isActive: boolean;
+}
+
+const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
+const DEFAULT_PAGE = 1;
+const DEFAULT_LIMIT = 9;
+
+const BATCH_SORT_MAP: Record<BatchSortOption, Record<string, 1 | -1>> = {
+  "price-asc": { pricePerKg: 1, _id: -1 },
+  "price-desc": { pricePerKg: -1, _id: -1 },
+  "harvest-soon": { harvestDate: 1, _id: -1 },
+};
+
+const DEFAULT_BATCH_SORT: Record<string, 1 | -1> = { createdAt: -1, _id: -1 };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isBatchStatus(value: unknown): value is BatchStatus {
+  return (
+    typeof value === "string" &&
+    (BATCH_STATUSES as readonly string[]).includes(value)
+  );
+}
+
+function isBatchSortOption(value: unknown): value is BatchSortOption {
+  return (
+    typeof value === "string" &&
+    (BATCH_SORT_OPTIONS as readonly string[]).includes(value)
+  );
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function parsePositiveIntegerFilter(
+  value: unknown,
+  defaultValue: number,
+  name: "page" | "limit"
+): number {
+  if (value === undefined) {
+    return defaultValue;
+  }
+
+  if (typeof value !== "number" || !Number.isInteger(value) || value <= 0) {
+    throw new BatchServiceError(
+      "BATCH_VALIDATION_ERROR",
+      `${name === "page" ? "Page" : "Limit"} filter must be a positive integer.`
+    );
+  }
+
+  return value;
+}
+
+function assertValidBatchId(id: string): void {
+  if (
+    typeof id !== "string" ||
+    !OBJECT_ID_PATTERN.test(id) ||
+    !Types.ObjectId.isValid(id)
+  ) {
+    throw new BatchServiceError("BATCH_INVALID_ID", "Invalid batch ID.");
+  }
+}
+
+function parseCropId(value: unknown): Types.ObjectId {
+  if (value instanceof Types.ObjectId) {
+    return value;
+  }
+
+  if (
+    typeof value === "string" &&
+    OBJECT_ID_PATTERN.test(value) &&
+    Types.ObjectId.isValid(value)
+  ) {
+    return new Types.ObjectId(value);
+  }
+
+  throw new BatchServiceError("CROP_INVALID_ID", "Invalid crop ID.");
+}
+
+function batchNotFoundError(): BatchServiceError {
+  return new BatchServiceError("BATCH_NOT_FOUND", "Batch not found.");
+}
+
+function pickMutableFields(input: UpdateBatchInput): UpdateBatchInput {
+  const value: unknown = input;
+  if (!isRecord(value)) {
+    throw new BatchServiceError(
+      "BATCH_VALIDATION_ERROR",
+      "Invalid batch data."
+    );
+  }
+
+  // Only these fields are writable on an open batch. Immutable fields such as
+  // cropId, cropName, category, operatorEmail, operatorName, farmName,
+  // availableKg, status, _id, and createdAt are intentionally ignored.
+  const sanitized: UpdateBatchInput = {};
+
+  if (input.title !== undefined) sanitized.title = input.title;
+  if (input.description !== undefined) {
+    sanitized.description = input.description;
+  }
+  if (input.image !== undefined) sanitized.image = input.image;
+  if (input.district !== undefined) sanitized.district = input.district;
+  if (input.harvestDate !== undefined) {
+    sanitized.harvestDate = input.harvestDate;
+  }
+  if (input.totalKg !== undefined) sanitized.totalKg = input.totalKg;
+  if (input.pricePerKg !== undefined) sanitized.pricePerKg = input.pricePerKg;
+  if (input.minOrderKg !== undefined) sanitized.minOrderKg = input.minOrderKg;
+  if (input.deliveryCharge !== undefined) {
+    sanitized.deliveryCharge = input.deliveryCharge;
+  }
+
+  return sanitized;
+}
+
+function normalizeBatchError(error: unknown): BatchServiceError {
+  if (error instanceof BatchServiceError) {
+    return error;
+  }
+
+  if (
+    error instanceof mongoose.Error.ValidationError ||
+    error instanceof mongoose.Error.CastError
+  ) {
+    const fieldErrors: Record<string, string> = {};
+
+    if (error instanceof mongoose.Error.ValidationError) {
+      for (const [field, fieldError] of Object.entries(error.errors)) {
+        fieldErrors[field] =
+          fieldError instanceof mongoose.Error.CastError
+            ? `Invalid value for field "${field}".`
+            : fieldError.message;
+      }
+    } else {
+      fieldErrors[error.path] = `Invalid value for field "${error.path}".`;
+    }
+
+    return new BatchServiceError(
+      "BATCH_VALIDATION_ERROR",
+      "Batch validation failed.",
+      fieldErrors
+    );
+  }
+
+  if (error instanceof mongoose.Error.DocumentNotFoundError) {
+    return batchNotFoundError();
+  }
+
+  return new BatchServiceError(
+    "BATCH_DATABASE_ERROR",
+    "Unable to complete the batch operation."
+  );
+}
+
+export async function createBatch(
+  input: CreateBatchInput
+): Promise<BatchDocument> {
+  if (!isRecord(input)) {
+    throw new BatchServiceError(
+      "BATCH_VALIDATION_ERROR",
+      "Invalid batch data."
+    );
+  }
+
+  const cropId = parseCropId(input.cropId);
+
+  try {
+    const crop = await CropModel.findById(cropId)
+      .select({ _id: 1, name: 1, category: 1, isActive: 1 })
+      .lean<CropLookupRecord | null>();
+
+    if (!crop) {
+      throw new BatchServiceError("CROP_NOT_FOUND", "Crop not found.");
+    }
+
+    if (crop.isActive !== true) {
+      throw new BatchServiceError(
+        "CROP_INACTIVE",
+        "Cannot create a batch for an inactive crop."
+      );
+    }
+
+    // Always copy cropName and category from the authoritative Crop document.
+    // Status defaults to "open" and availableKg defaults to totalKg in the schema.
+    const batch = new BatchModel({
+      cropId: crop._id,
+      cropName: crop.name,
+      category: crop.category,
+      title: input.title,
+      description: input.description,
+      image: input.image,
+      district: input.district,
+      harvestDate: input.harvestDate,
+      totalKg: input.totalKg,
+      pricePerKg: input.pricePerKg,
+      minOrderKg: input.minOrderKg,
+      deliveryCharge: input.deliveryCharge,
+      operatorName: input.operatorName,
+      operatorEmail: input.operatorEmail,
+      farmName: input.farmName,
+    });
+
+    await batch.save();
+    return batch;
+  } catch (error) {
+    throw normalizeBatchError(error);
+  }
+}
+
+export async function getAllBatches(
+  filters: GetBatchesFilters = {}
+): Promise<PaginatedBatchesResult> {
+  if (!isRecord(filters)) {
+    throw new BatchServiceError(
+      "BATCH_VALIDATION_ERROR",
+      "Invalid batch filters."
+    );
+  }
+
+  const query: QueryFilter<Batch> = {};
+
+  if (filters.search !== undefined) {
+    if (typeof filters.search !== "string") {
+      throw new BatchServiceError(
+        "BATCH_VALIDATION_ERROR",
+        "Search filter must be a string."
+      );
+    }
+
+    const search = filters.search.trim();
+    if (search.length > 0) {
+      const pattern = new RegExp(escapeRegExp(search), "i");
+      query.$or = [{ title: pattern }, { cropName: pattern }];
+    }
+  }
+
+  if (filters.category !== undefined) {
+    if (typeof filters.category !== "string") {
+      throw new BatchServiceError(
+        "BATCH_VALIDATION_ERROR",
+        "Category filter must be a string."
+      );
+    }
+
+    const category = filters.category.trim();
+    if (category.length > 0) {
+      query.category = category;
+    }
+  }
+
+  if (filters.district !== undefined) {
+    if (typeof filters.district !== "string") {
+      throw new BatchServiceError(
+        "BATCH_VALIDATION_ERROR",
+        "District filter must be a string."
+      );
+    }
+
+    const district = filters.district.trim();
+    if (district.length > 0) {
+      query.district = district;
+    }
+  }
+
+  if (filters.status !== undefined) {
+    if (!isBatchStatus(filters.status)) {
+      throw new BatchServiceError(
+        "BATCH_VALIDATION_ERROR",
+        `Status filter must be one of: ${BATCH_STATUSES.join(", ")}.`
+      );
+    }
+
+    query.status = filters.status;
+  } else {
+    // Public listing returns open batches (including sold-out batches).
+    query.status = "open";
+  }
+
+  if (filters.available !== undefined) {
+    if (typeof filters.available !== "boolean") {
+      throw new BatchServiceError(
+        "BATCH_VALIDATION_ERROR",
+        "Available filter must be a boolean."
+      );
+    }
+
+    if (filters.available) {
+      query.availableKg = { $gt: 0 };
+    }
+  }
+
+  let sortSpec: Record<string, 1 | -1> = DEFAULT_BATCH_SORT;
+  if (filters.sort !== undefined) {
+    if (!isBatchSortOption(filters.sort)) {
+      throw new BatchServiceError(
+        "BATCH_VALIDATION_ERROR",
+        `Sort filter must be one of: ${BATCH_SORT_OPTIONS.join(", ")}.`
+      );
+    }
+
+    sortSpec = BATCH_SORT_MAP[filters.sort];
+  }
+
+  const page = parsePositiveIntegerFilter(filters.page, DEFAULT_PAGE, "page");
+  const limit = parsePositiveIntegerFilter(
+    filters.limit,
+    DEFAULT_LIMIT,
+    "limit"
+  );
+  const skip = (page - 1) * limit;
+
+  try {
+    const [batches, total] = await Promise.all([
+      BatchModel.find(query).sort(sortSpec).skip(skip).limit(limit).exec(),
+      BatchModel.countDocuments(query).exec(),
+    ]);
+
+    const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
+
+    return {
+      batches,
+      total,
+      page,
+      totalPages,
+      limit,
+    };
+  } catch (error) {
+    throw normalizeBatchError(error);
+  }
+}
+
+export async function getBatchById(id: string): Promise<BatchDocument> {
+  assertValidBatchId(id);
+
+  try {
+    const batch = await BatchModel.findById(id).exec();
+    if (!batch) {
+      throw batchNotFoundError();
+    }
+
+    return batch;
+  } catch (error) {
+    throw normalizeBatchError(error);
+  }
+}
+
+export async function updateBatch(
+  id: string,
+  input: UpdateBatchInput
+): Promise<BatchDocument> {
+  assertValidBatchId(id);
+
+  const sanitizedInput = pickMutableFields(input);
+  if (Object.keys(sanitizedInput).length === 0) {
+    throw new BatchServiceError(
+      "BATCH_VALIDATION_ERROR",
+      "No valid fields were provided for update."
+    );
+  }
+
+  try {
+    const batch = await BatchModel.findById(id).exec();
+    if (!batch) {
+      throw batchNotFoundError();
+    }
+
+    if (batch.status !== "open") {
+      throw new BatchServiceError(
+        "BATCH_NOT_OPEN",
+        "Only open batches can be updated."
+      );
+    }
+
+    if (sanitizedInput.totalKg !== undefined) {
+      if (
+        typeof sanitizedInput.totalKg !== "number" ||
+        !Number.isFinite(sanitizedInput.totalKg) ||
+        sanitizedInput.totalKg <= 0
+      ) {
+        throw new BatchServiceError(
+          "BATCH_VALIDATION_ERROR",
+          "Batch validation failed.",
+          {
+            totalKg: "Total quantity (kg) must be a positive number.",
+          }
+        );
+      }
+
+      const soldKg = Math.max(0, batch.totalKg - batch.availableKg);
+      if (sanitizedInput.totalKg < soldKg) {
+        throw new BatchServiceError(
+          "BATCH_VALIDATION_ERROR",
+          "Batch validation failed.",
+          {
+            totalKg:
+              "Total quantity (kg) cannot be less than the quantity already sold.",
+          }
+        );
+      }
+
+      // Preserve the quantity already sold when totalKg changes.
+      batch.set({
+        ...sanitizedInput,
+        availableKg: sanitizedInput.totalKg - soldKg,
+      });
+    } else {
+      batch.set(sanitizedInput);
+    }
+
+    await batch.save();
+    return batch;
+  } catch (error) {
+    throw normalizeBatchError(error);
+  }
+}
+
+export async function deleteBatch(id: string): Promise<BatchDocument> {
+  assertValidBatchId(id);
+
+  try {
+    // Order reference protection belongs to a later task once the Order module exists.
+    const deleted = await BatchModel.findOneAndDelete({
+      _id: id,
+      status: "open",
+    }).exec();
+
+    if (!deleted) {
+      const existing = await BatchModel.findById(id)
+        .select({ _id: 1 })
+        .lean<{ _id: Types.ObjectId } | null>();
+
+      if (!existing) {
+        throw batchNotFoundError();
+      }
+
+      throw new BatchServiceError(
+        "BATCH_NOT_OPEN",
+        "Only open batches can be deleted."
+      );
+    }
+
+    return deleted;
+  } catch (error) {
+    throw normalizeBatchError(error);
+  }
+}
