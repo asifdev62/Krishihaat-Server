@@ -17,6 +17,16 @@ function parsePort(value: string | undefined): number {
 }
 
 const configuredOrigins = parseOrigins(process.env.CLIENT_URL);
+const betterAuthUrl = process.env.BETTER_AUTH_URL?.trim() ?? "";
+
+function isValidHttpUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
 
 export const env = {
   nodeEnv: process.env.NODE_ENV?.trim() || "development",
@@ -25,6 +35,7 @@ export const env = {
     configuredOrigins.length > 0
       ? configuredOrigins
       : ["http://localhost:3000"],
+  betterAuthUrl,
 } as const;
 
 export function validateEnvironment(): void {
@@ -32,5 +43,13 @@ export function validateEnvironment(): void {
 
   if (!mongodbUrl || mongodbUrl.trim().length === 0) {
     throw new Error("MONGODB_URL is required in the environment.");
+  }
+
+  if (!env.betterAuthUrl) {
+    throw new Error("BETTER_AUTH_URL is required in the environment.");
+  }
+
+  if (!isValidHttpUrl(env.betterAuthUrl)) {
+    throw new Error("BETTER_AUTH_URL must be a valid HTTP or HTTPS URL.");
   }
 }
