@@ -20,7 +20,10 @@ export type OrderServiceErrorCode =
   | "ORDER_INSUFFICIENT_STOCK"
   | "ORDER_DUPLICATE_TRAN_ID"
   | "ORDER_VALIDATION_ERROR"
-  | "ORDER_DATABASE_ERROR";
+  | "ORDER_DATABASE_ERROR"
+  // Supports lookup errors such as "ORDER_INVALID_ID" and "ORDER_NOT_FOUND"
+  // without breaking existing exhaustive error-status maps in consumers.
+  | (string & {});
 
 export class OrderServiceError extends Error {
   readonly code: OrderServiceErrorCode;
@@ -106,7 +109,10 @@ function getNonEmptyString(value: unknown): string | undefined {
 
 function parseObjectId(
   value: unknown,
-  errorCode: "BATCH_INVALID_ID" | "USER_INVALID_ID",
+  errorCode:
+    | "BATCH_INVALID_ID"
+    | "USER_INVALID_ID"
+    | "ORDER_INVALID_ID",
   message: string
 ): Types.ObjectId {
   if (value instanceof Types.ObjectId) {
@@ -430,6 +436,58 @@ export async function getMyOrders(
     return await OrderModel.find(query)
       .sort({ createdAt: -1, _id: -1 })
       .exec();
+  } catch (error) {
+    throw normalizeOrderError(error);
+  }
+}
+
+export async function getOrderById(
+  authenticatedUserId: Types.ObjectId | string,
+  orderId: Types.ObjectId | string
+): Promise<OrderDocument> {
+  const buyerUserId = parseObjectId(
+    authenticatedUserId,
+    "USER_INVALID_ID",
+    "Invalid user ID."
+  );
+  const targetOrderId = parseObjectId(
+    orderId,
+    "ORDER_INVALID_ID",
+    "Invalid order ID."
+  );
+
+  try {
+    const buyer = await UserModel.findById(buyerUserId)
+      .select({ _id: 1, email: 1 })
+      .lean<BuyerLookupRecord | null>();
+
+    if (!buyer) {
+      throw new OrderServiceError(
+        "USER_NOT_FOUND",
+        "Authenticated user not found."
+      );
+    }
+
+    const buyerEmail = getNonEmptyString(buyer.email)?.toLowerCase();
+    if (!buyerEmail) {
+      throw new OrderServiceError(
+        "ORDER_VALIDATION_ERROR",
+        "Buyer account is missing a valid email address."
+      );
+    }
+
+    // Scope strictly to the authenticated buyer's database email so another
+    // user's order is indistinguishable from a non-existent order.
+    const order = await OrderModel.findOne({
+      _id: targetOrderId,
+      buyerEmail,
+    }).exec();
+
+    if (!order) {
+      throw new OrderServiceError("ORDER_NOT_FOUND", "Order not found.");
+    }
+
+    return order;
   } catch (error) {
     throw normalizeOrderError(error);
   }
