@@ -39,6 +39,15 @@ export interface ProcessPaymentSuccessResult {
   refundPending: boolean;
 }
 
+export interface ProcessPaymentFailInput {
+  tranId: string;
+}
+
+export interface ProcessPaymentFailResult {
+  order: OrderDocument;
+  alreadyProcessed: boolean;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -87,6 +96,22 @@ function parsePaymentSuccessInput(input: ProcessPaymentSuccessInput): {
 
   return {
     valId: getRequiredCallbackValue(rawInput.valId, "val_id", 120),
+    tranId: getRequiredCallbackValue(rawInput.tranId, "tran_id", 120),
+  };
+}
+
+function parsePaymentFailInput(input: ProcessPaymentFailInput): {
+  tranId: string;
+} {
+  const rawInput: unknown = input;
+  if (!isRecord(rawInput)) {
+    throw new PaymentServiceError(
+      "PAYMENT_INVALID_INPUT",
+      "Invalid payment callback data."
+    );
+  }
+
+  return {
     tranId: getRequiredCallbackValue(rawInput.tranId, "tran_id", 120),
   };
 }
@@ -166,6 +191,24 @@ function createValidPaymentRecord(
   }
 
   return payment;
+}
+
+function createFailedPaymentRecord(
+  order: OrderDocument
+): Omit<Payment, "createdAt"> {
+  // No trusted card details are available on the fail callback, so cardType
+  // is intentionally omitted.
+  return {
+    orderId: order._id,
+    batchId: order.batchId,
+    tranId: order.tranId,
+    amount: order.totalAmount,
+    currency: "BDT",
+    status: "FAILED",
+    buyerEmail: order.buyerEmail,
+    operatorEmail: order.operatorEmail,
+    cropName: order.cropName,
+  };
 }
 
 export async function processPaymentSuccess(
@@ -307,6 +350,107 @@ export async function processPaymentSuccess(
         stockReduced,
         refundPending: !stockReduced,
       };
+    });
+  } catch (error) {
+    if (error instanceof PaymentServiceError) {
+      throw error;
+    }
+
+    throw normalizePaymentError(error);
+  } finally {
+    await session.endSession();
+  }
+}
+
+export async function processPaymentFail(
+  input: ProcessPaymentFailInput
+): Promise<ProcessPaymentFailResult> {
+  const { tranId } = parsePaymentFailInput(input);
+
+  let order: OrderDocument | null;
+  try {
+    order = await OrderModel.findOne({ tranId }).exec();
+  } catch (error) {
+    throw normalizePaymentError(error);
+  }
+
+  if (!order) {
+    throw new PaymentServiceError("PAYMENT_ORDER_NOT_FOUND", "Order not found.");
+  }
+
+  const orderId = order._id;
+
+  let session;
+  try {
+    session = await mongoose.connection.startSession();
+  } catch (error) {
+    throw normalizePaymentError(error);
+  }
+
+  try {
+    return await session.withTransaction(async () => {
+      const currentOrder = await OrderModel.findOne({
+        _id: orderId,
+        tranId,
+      })
+        .session(session)
+        .exec();
+
+      if (!currentOrder) {
+        throw new PaymentServiceError(
+          "PAYMENT_ORDER_NOT_FOUND",
+          "Order not found."
+        );
+      }
+
+      // Never downgrade a paid or confirmed order, and never alter an order
+      // that is already cancelled/refund pending or otherwise non-pending.
+      if (
+        currentOrder.paymentStatus === "paid" ||
+        currentOrder.paymentStatus === "refund_pending" ||
+        currentOrder.status !== "pending"
+      ) {
+        return { order: currentOrder, alreadyProcessed: true };
+      }
+
+      // Never overwrite an existing VALID payment or create another payment
+      // record for a transaction that was already processed.
+      const existingPayment = await PaymentModel.findOne({
+        orderId: currentOrder._id,
+        tranId,
+        status: "VALID",
+      })
+        .session(session)
+        .exec();
+
+      if (existingPayment) {
+        return { order: currentOrder, alreadyProcessed: true };
+      }
+
+      const existingFailedPayment = await PaymentModel.findOne({
+        orderId: currentOrder._id,
+        tranId,
+        status: "FAILED",
+      })
+        .session(session)
+        .exec();
+
+      if (existingFailedPayment) {
+        return { order: currentOrder, alreadyProcessed: true };
+      }
+
+      if (currentOrder.paymentStatus !== "unpaid") {
+        return { order: currentOrder, alreadyProcessed: true };
+      }
+
+      currentOrder.status = "failed";
+      currentOrder.paymentStatus = "unpaid";
+      await currentOrder.save({ session });
+
+      const payment = createFailedPaymentRecord(currentOrder);
+      await new PaymentModel(payment).save({ session });
+
+      return { order: currentOrder, alreadyProcessed: false };
     });
   } catch (error) {
     if (error instanceof PaymentServiceError) {

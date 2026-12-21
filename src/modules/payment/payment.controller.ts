@@ -2,8 +2,10 @@ import type { NextFunction, Request, Response } from "express";
 import { env } from "../../config/env.js";
 import {
   PaymentServiceError,
+  processPaymentFail,
   processPaymentSuccess,
   type PaymentServiceErrorCode,
+  type ProcessPaymentFailInput,
   type ProcessPaymentSuccessInput,
 } from "./payment.service.js";
 
@@ -93,7 +95,25 @@ function parseSuccessCallbackBody(body: unknown): ProcessPaymentSuccessInput {
   };
 }
 
-function buildSuccessRedirectUrl(orderId: string): string {
+function parseFailCallbackBody(body: unknown): ProcessPaymentFailInput {
+  if (!isRecord(body)) {
+    throw new PaymentServiceError(
+      "PAYMENT_INVALID_INPUT",
+      "Invalid payment callback data."
+    );
+  }
+
+  // Only tran_id is read from the fail callback body. Amount, currency,
+  // status, card details, and any redirect URL from the callback are ignored.
+  return {
+    tranId: parseRequiredString(body.tran_id, "tran_id", 120),
+  };
+}
+
+function buildPaymentRedirectUrl(
+  pathname: "/payment/success" | "/payment/fail",
+  orderId: string
+): string {
   const frontendOrigin = env.clientOrigins[0];
 
   if (!frontendOrigin) {
@@ -105,7 +125,7 @@ function buildSuccessRedirectUrl(orderId: string): string {
 
   let redirectUrl: URL;
   try {
-    redirectUrl = new URL("/payment/success", frontendOrigin);
+    redirectUrl = new URL(pathname, frontendOrigin);
   } catch {
     throw new PaymentServiceError(
       "PAYMENT_CONFIGURATION_ERROR",
@@ -125,7 +145,29 @@ export async function handlePaymentSuccess(
   try {
     const input = parseSuccessCallbackBody(req.body);
     const result = await processPaymentSuccess(input);
-    const redirectUrl = buildSuccessRedirectUrl(String(result.order._id));
+    const redirectUrl = buildPaymentRedirectUrl(
+      "/payment/success",
+      String(result.order._id)
+    );
+
+    res.redirect(redirectUrl);
+  } catch (error) {
+    next(toHttpError(error));
+  }
+}
+
+export async function handlePaymentFail(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const input = parseFailCallbackBody(req.body);
+    const result = await processPaymentFail(input);
+    const redirectUrl = buildPaymentRedirectUrl(
+      "/payment/fail",
+      String(result.order._id)
+    );
 
     res.redirect(redirectUrl);
   } catch (error) {
