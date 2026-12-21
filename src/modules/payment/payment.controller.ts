@@ -2,9 +2,11 @@ import type { NextFunction, Request, Response } from "express";
 import { env } from "../../config/env.js";
 import {
   PaymentServiceError,
+  processPaymentCancel,
   processPaymentFail,
   processPaymentSuccess,
   type PaymentServiceErrorCode,
+  type ProcessPaymentCancelInput,
   type ProcessPaymentFailInput,
   type ProcessPaymentSuccessInput,
 } from "./payment.service.js";
@@ -95,7 +97,7 @@ function parseSuccessCallbackBody(body: unknown): ProcessPaymentSuccessInput {
   };
 }
 
-function parseFailCallbackBody(body: unknown): ProcessPaymentFailInput {
+function parseTranIdCallbackBody(body: unknown): ProcessPaymentFailInput {
   if (!isRecord(body)) {
     throw new PaymentServiceError(
       "PAYMENT_INVALID_INPUT",
@@ -103,7 +105,7 @@ function parseFailCallbackBody(body: unknown): ProcessPaymentFailInput {
     );
   }
 
-  // Only tran_id is read from the fail callback body. Amount, currency,
+  // Only tran_id is read from the fail/cancel callback body. Amount, currency,
   // status, card details, and any redirect URL from the callback are ignored.
   return {
     tranId: parseRequiredString(body.tran_id, "tran_id", 120),
@@ -111,7 +113,7 @@ function parseFailCallbackBody(body: unknown): ProcessPaymentFailInput {
 }
 
 function buildPaymentRedirectUrl(
-  pathname: "/payment/success" | "/payment/fail",
+  pathname: "/payment/success" | "/payment/fail" | "/payment/cancel",
   orderId: string
 ): string {
   const frontendOrigin = env.clientOrigins[0];
@@ -162,10 +164,29 @@ export async function handlePaymentFail(
   next: NextFunction
 ): Promise<void> {
   try {
-    const input = parseFailCallbackBody(req.body);
+    const input = parseTranIdCallbackBody(req.body);
     const result = await processPaymentFail(input);
     const redirectUrl = buildPaymentRedirectUrl(
       "/payment/fail",
+      String(result.order._id)
+    );
+
+    res.redirect(redirectUrl);
+  } catch (error) {
+    next(toHttpError(error));
+  }
+}
+
+export async function handlePaymentCancel(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const input: ProcessPaymentCancelInput = parseTranIdCallbackBody(req.body);
+    const result = await processPaymentCancel(input);
+    const redirectUrl = buildPaymentRedirectUrl(
+      "/payment/cancel",
       String(result.order._id)
     );
 

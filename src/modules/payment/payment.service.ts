@@ -48,6 +48,15 @@ export interface ProcessPaymentFailResult {
   alreadyProcessed: boolean;
 }
 
+export interface ProcessPaymentCancelInput {
+  tranId: string;
+}
+
+export interface ProcessPaymentCancelResult {
+  order: OrderDocument;
+  alreadyProcessed: boolean;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -100,7 +109,7 @@ function parsePaymentSuccessInput(input: ProcessPaymentSuccessInput): {
   };
 }
 
-function parsePaymentFailInput(input: ProcessPaymentFailInput): {
+function parsePaymentTranIdInput(input: { tranId: string }): {
   tranId: string;
 } {
   const rawInput: unknown = input;
@@ -193,18 +202,19 @@ function createValidPaymentRecord(
   return payment;
 }
 
-function createFailedPaymentRecord(
-  order: OrderDocument
+function createTerminalPaymentRecord(
+  order: OrderDocument,
+  status: "FAILED" | "CANCELLED"
 ): Omit<Payment, "createdAt"> {
-  // No trusted card details are available on the fail callback, so cardType
-  // is intentionally omitted.
+  // No trusted card details are available on fail/cancel callbacks, so
+  // cardType is intentionally omitted.
   return {
     orderId: order._id,
     batchId: order.batchId,
     tranId: order.tranId,
     amount: order.totalAmount,
     currency: "BDT",
-    status: "FAILED",
+    status,
     buyerEmail: order.buyerEmail,
     operatorEmail: order.operatorEmail,
     cropName: order.cropName,
@@ -362,10 +372,11 @@ export async function processPaymentSuccess(
   }
 }
 
-export async function processPaymentFail(
-  input: ProcessPaymentFailInput
+async function processTerminalPaymentCallback(
+  input: { tranId: string },
+  paymentStatus: "FAILED" | "CANCELLED"
 ): Promise<ProcessPaymentFailResult> {
-  const { tranId } = parsePaymentFailInput(input);
+  const { tranId } = parsePaymentTranIdInput(input);
 
   let order: OrderDocument | null;
   try {
@@ -427,15 +438,15 @@ export async function processPaymentFail(
         return { order: currentOrder, alreadyProcessed: true };
       }
 
-      const existingFailedPayment = await PaymentModel.findOne({
+      const existingTerminalPayment = await PaymentModel.findOne({
         orderId: currentOrder._id,
         tranId,
-        status: "FAILED",
+        status: paymentStatus,
       })
         .session(session)
         .exec();
 
-      if (existingFailedPayment) {
+      if (existingTerminalPayment) {
         return { order: currentOrder, alreadyProcessed: true };
       }
 
@@ -447,7 +458,7 @@ export async function processPaymentFail(
       currentOrder.paymentStatus = "unpaid";
       await currentOrder.save({ session });
 
-      const payment = createFailedPaymentRecord(currentOrder);
+      const payment = createTerminalPaymentRecord(currentOrder, paymentStatus);
       await new PaymentModel(payment).save({ session });
 
       return { order: currentOrder, alreadyProcessed: false };
@@ -461,4 +472,16 @@ export async function processPaymentFail(
   } finally {
     await session.endSession();
   }
+}
+
+export async function processPaymentFail(
+  input: ProcessPaymentFailInput
+): Promise<ProcessPaymentFailResult> {
+  return processTerminalPaymentCallback(input, "FAILED");
+}
+
+export async function processPaymentCancel(
+  input: ProcessPaymentCancelInput
+): Promise<ProcessPaymentCancelResult> {
+  return processTerminalPaymentCallback(input, "CANCELLED");
 }
