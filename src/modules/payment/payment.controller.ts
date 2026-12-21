@@ -1,8 +1,11 @@
 import type { NextFunction, Request, Response } from "express";
 import { env } from "../../config/env.js";
+import type { PaymentStatus } from "./payment.model.js";
 import {
   PaymentServiceError,
   getMyPayments as getMyPaymentsService,
+  isPaymentStatus,
+  listPaymentsForAdmin,
   processPaymentCancel,
   processPaymentFail,
   processPaymentSuccess,
@@ -142,6 +145,26 @@ function buildPaymentRedirectUrl(
   return redirectUrl.toString();
 }
 
+const INVALID_PAYMENT_STATUS_FILTER_MESSAGE =
+  "Query parameter 'status' must be one of: VALID, FAILED, CANCELLED.";
+
+function parsePaymentStatusFilter(value: unknown): PaymentStatus | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+
+  if (typeof value !== "string") {
+    throw new PaymentHttpError(400, INVALID_PAYMENT_STATUS_FILTER_MESSAGE);
+  }
+
+  const status = value.trim();
+  if (!isPaymentStatus(status)) {
+    throw new PaymentHttpError(400, INVALID_PAYMENT_STATUS_FILTER_MESSAGE);
+  }
+
+  return status;
+}
+
 export async function handlePaymentSuccess(
   req: Request,
   res: Response,
@@ -218,6 +241,29 @@ export async function handleGetMyPayments(
       success: true,
       message: "Payment history retrieved successfully.",
       data: payments,
+    });
+  } catch (error) {
+    next(toHttpError(error));
+  }
+}
+
+export async function handleGetAdminPayments(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    // Only the optional status filter is accepted from the client.
+    const status = parsePaymentStatusFilter(req.query.status);
+    const result = await listPaymentsForAdmin({ status });
+
+    res.status(200).json({
+      success: true,
+      message: "Payments retrieved successfully.",
+      data: {
+        payments: result.payments,
+        totalValidRevenue: result.totalValidRevenue,
+      },
     });
   } catch (error) {
     next(toHttpError(error));

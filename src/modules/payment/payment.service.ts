@@ -1,8 +1,9 @@
-import mongoose, { Types } from "mongoose";
+import mongoose, { Types, type QueryFilter } from "mongoose";
 import { BatchModel } from "../batch/batch.model.js";
 import { OrderModel, type OrderDocument } from "../order/order.model.js";
 import { UserModel } from "../user/user.model.js";
 import {
+  PAYMENT_STATUSES,
   PaymentModel,
   type Payment,
   type PaymentDocument,
@@ -78,12 +79,76 @@ export interface BuyerPaymentSummary {
   createdAt: Date;
 }
 
+export interface AdminPaymentSummary {
+  _id: string;
+  orderId: string;
+  batchId: string;
+  tranId: string;
+  buyerEmail: string;
+  operatorEmail: string;
+  cropName: string;
+  amount: number;
+  currency: string;
+  status: PaymentStatus;
+  cardType?: string;
+  createdAt: Date;
+}
+
+export interface ListAdminPaymentsFilters {
+  status?: PaymentStatus;
+}
+
+export interface AdminPaymentListing {
+  payments: AdminPaymentSummary[];
+  totalValidRevenue: number;
+}
+
 interface BuyerLookupRecord {
   _id: Types.ObjectId;
   email?: unknown;
 }
 
+interface AdminPaymentRecord {
+  _id: Types.ObjectId;
+  orderId: Types.ObjectId;
+  batchId: Types.ObjectId;
+  tranId: string;
+  buyerEmail: string;
+  operatorEmail: string;
+  cropName: string;
+  amount: number;
+  currency: string;
+  status: PaymentStatus;
+  cardType?: string;
+  createdAt: Date;
+}
+
+interface AdminPaymentRevenueRecord {
+  amount?: unknown;
+}
+
 const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
+const SAFE_ADMIN_PAYMENT_SELECTION = {
+  _id: 1,
+  orderId: 1,
+  batchId: 1,
+  tranId: 1,
+  buyerEmail: 1,
+  operatorEmail: 1,
+  cropName: 1,
+  amount: 1,
+  currency: 1,
+  status: 1,
+  cardType: 1,
+  createdAt: 1,
+} as const;
+
+export function isPaymentStatus(value: unknown): value is PaymentStatus {
+  return (
+    typeof value === "string" &&
+    (PAYMENT_STATUSES as readonly string[]).includes(value)
+  );
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -309,6 +374,84 @@ export async function getMyPayments(
       .exec();
 
     return payments.map(toBuyerPaymentSummary);
+  } catch (error) {
+    throw normalizePaymentError(error);
+  }
+}
+
+function toAdminPaymentSummary(
+  payment: AdminPaymentRecord
+): AdminPaymentSummary {
+  const summary: AdminPaymentSummary = {
+    _id: toIdString(payment._id),
+    orderId: toIdString(payment.orderId),
+    batchId: toIdString(payment.batchId),
+    tranId: payment.tranId,
+    buyerEmail: payment.buyerEmail,
+    operatorEmail: payment.operatorEmail,
+    cropName: payment.cropName,
+    amount: payment.amount,
+    currency: payment.currency,
+    status: payment.status,
+    createdAt: payment.createdAt,
+  };
+
+  if (
+    typeof payment.cardType === "string" &&
+    payment.cardType.trim().length > 0
+  ) {
+    summary.cardType = payment.cardType.trim();
+  }
+
+  return summary;
+}
+
+function sumValidPaymentRevenue(
+  payments: AdminPaymentRevenueRecord[]
+): number {
+  return payments.reduce((total, payment) => {
+    const amount = payment.amount;
+    return typeof amount === "number" && Number.isFinite(amount)
+      ? total + amount
+      : total;
+  }, 0);
+}
+
+export async function listPaymentsForAdmin(
+  filters: ListAdminPaymentsFilters = {}
+): Promise<AdminPaymentListing> {
+  if (
+    filters.status !== undefined &&
+    !isPaymentStatus(filters.status)
+  ) {
+    throw new PaymentServiceError(
+      "PAYMENT_INVALID_INPUT",
+      "Query parameter 'status' must be one of: VALID, FAILED, CANCELLED."
+    );
+  }
+
+  const query: QueryFilter<Payment> = {};
+  if (filters.status !== undefined) {
+    query.status = filters.status;
+  }
+
+  try {
+    const [paymentRecords, validPaymentRecords] = await Promise.all([
+      PaymentModel.find(query)
+        .select(SAFE_ADMIN_PAYMENT_SELECTION)
+        .sort({ createdAt: -1, _id: -1 })
+        .lean<AdminPaymentRecord[]>(),
+      // Revenue always reflects all VALID payments, regardless of the active
+      // status filter above.
+      PaymentModel.find({ status: "VALID" })
+        .select({ amount: 1, _id: 0 })
+        .lean<AdminPaymentRevenueRecord[]>(),
+    ]);
+
+    return {
+      payments: paymentRecords.map(toAdminPaymentSummary),
+      totalValidRevenue: sumValidPaymentRevenue(validPaymentRecords),
+    };
   } catch (error) {
     throw normalizePaymentError(error);
   }
