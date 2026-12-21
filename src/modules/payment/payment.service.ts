@@ -1,7 +1,13 @@
-import mongoose from "mongoose";
+import mongoose, { Types } from "mongoose";
 import { BatchModel } from "../batch/batch.model.js";
 import { OrderModel, type OrderDocument } from "../order/order.model.js";
-import { PaymentModel, type Payment } from "./payment.model.js";
+import { UserModel } from "../user/user.model.js";
+import {
+  PaymentModel,
+  type Payment,
+  type PaymentDocument,
+  type PaymentStatus,
+} from "./payment.model.js";
 import {
   SSLCommerzError,
   validateSSLCommerzPayment,
@@ -15,7 +21,9 @@ export type PaymentServiceErrorCode =
   | "PAYMENT_CONFIGURATION_ERROR"
   | "PAYMENT_GATEWAY_ERROR"
   | "PAYMENT_NOT_ELIGIBLE"
-  | "PAYMENT_DATABASE_ERROR";
+  | "PAYMENT_DATABASE_ERROR"
+  | "PAYMENT_USER_INVALID_ID"
+  | "PAYMENT_USER_NOT_FOUND";
 
 export class PaymentServiceError extends Error {
   readonly code: PaymentServiceErrorCode;
@@ -56,6 +64,26 @@ export interface ProcessPaymentCancelResult {
   order: OrderDocument;
   alreadyProcessed: boolean;
 }
+
+export interface BuyerPaymentSummary {
+  _id: string;
+  orderId: string;
+  batchId: string;
+  tranId: string;
+  amount: number;
+  currency: string;
+  status: PaymentStatus;
+  cardType?: string;
+  cropName: string;
+  createdAt: Date;
+}
+
+interface BuyerLookupRecord {
+  _id: Types.ObjectId;
+  email?: unknown;
+}
+
+const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -176,6 +204,114 @@ function normalizePaymentError(error: unknown): PaymentServiceError {
     "PAYMENT_DATABASE_ERROR",
     "Unable to process the payment."
   );
+}
+
+function getNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function parseUserId(value: unknown): Types.ObjectId {
+  if (value instanceof Types.ObjectId) {
+    return value;
+  }
+
+  if (
+    typeof value === "string" &&
+    OBJECT_ID_PATTERN.test(value) &&
+    Types.ObjectId.isValid(value)
+  ) {
+    return new Types.ObjectId(value);
+  }
+
+  throw new PaymentServiceError(
+    "PAYMENT_USER_INVALID_ID",
+    "Invalid user ID."
+  );
+}
+
+function toIdString(value: unknown): string {
+  if (typeof value === "string") {
+    return value;
+  }
+
+  if (value instanceof Types.ObjectId) {
+    return value.toHexString();
+  }
+
+  if (
+    typeof value === "object" &&
+    value !== null &&
+    "toHexString" in value &&
+    typeof value.toHexString === "function"
+  ) {
+    return value.toHexString();
+  }
+
+  return String(value ?? "");
+}
+
+function toBuyerPaymentSummary(payment: PaymentDocument): BuyerPaymentSummary {
+  const summary: BuyerPaymentSummary = {
+    _id: toIdString(payment._id),
+    orderId: toIdString(payment.orderId),
+    batchId: toIdString(payment.batchId),
+    tranId: payment.tranId,
+    amount: payment.amount,
+    currency: payment.currency,
+    status: payment.status,
+    cropName: payment.cropName,
+    createdAt: payment.createdAt,
+  };
+
+  if (
+    typeof payment.cardType === "string" &&
+    payment.cardType.trim().length > 0
+  ) {
+    summary.cardType = payment.cardType.trim();
+  }
+
+  return summary;
+}
+
+export async function getMyPayments(
+  authenticatedUserId: Types.ObjectId | string
+): Promise<BuyerPaymentSummary[]> {
+  const buyerUserId = parseUserId(authenticatedUserId);
+
+  try {
+    const buyer = await UserModel.findById(buyerUserId)
+      .select({ _id: 1, email: 1 })
+      .lean<BuyerLookupRecord | null>();
+
+    if (!buyer) {
+      throw new PaymentServiceError(
+        "PAYMENT_USER_NOT_FOUND",
+        "Authenticated user not found."
+      );
+    }
+
+    const buyerEmail = getNonEmptyString(buyer.email)?.toLowerCase();
+    if (!buyerEmail) {
+      throw new PaymentServiceError(
+        "PAYMENT_INVALID_INPUT",
+        "Buyer account is missing a valid email address."
+      );
+    }
+
+    // Scope strictly to the authenticated buyer's database email.
+    const payments = await PaymentModel.find({ buyerEmail })
+      .sort({ createdAt: -1, _id: -1 })
+      .exec();
+
+    return payments.map(toBuyerPaymentSummary);
+  } catch (error) {
+    throw normalizePaymentError(error);
+  }
 }
 
 function createValidPaymentRecord(

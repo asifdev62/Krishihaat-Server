@@ -1,5 +1,8 @@
 import { Router } from "express";
+import { authenticate } from "../../middleware/authenticate.js";
+import { requireRole } from "../../middleware/authorize.js";
 import {
+  handleGetMyPayments,
   handlePaymentCancel,
   handlePaymentFail,
   handlePaymentSuccess,
@@ -11,3 +14,6 @@ export const paymentRouter = Router();
 paymentRouter.post("/success", handlePaymentSuccess);
 paymentRouter.post("/fail", handlePaymentFail);
 paymentRouter.post("/cancel", handlePaymentCancel);
+
+// Buyer payment history.
+paymentRouter.get("/my", authenticate, requireRole("user"), handleGetMyPayments);

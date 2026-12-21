@@ -2,6 +2,7 @@ import type { NextFunction, Request, Response } from "express";
 import { env } from "../../config/env.js";
 import {
   PaymentServiceError,
+  getMyPayments as getMyPaymentsService,
   processPaymentCancel,
   processPaymentFail,
   processPaymentSuccess,
@@ -19,6 +20,8 @@ const PAYMENT_ERROR_STATUS: Record<PaymentServiceErrorCode, number> = {
   PAYMENT_GATEWAY_ERROR: 502,
   PAYMENT_NOT_ELIGIBLE: 409,
   PAYMENT_DATABASE_ERROR: 500,
+  PAYMENT_USER_INVALID_ID: 401,
+  PAYMENT_USER_NOT_FOUND: 401,
 };
 
 class PaymentHttpError extends Error {
@@ -191,6 +194,31 @@ export async function handlePaymentCancel(
     );
 
     res.redirect(redirectUrl);
+  } catch (error) {
+    next(toHttpError(error));
+  }
+}
+
+export async function handleGetMyPayments(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const auth = req.auth;
+
+    if (!auth) {
+      throw new PaymentHttpError(401, "Authentication is required.");
+    }
+
+    // Buyer identity comes strictly from the authenticated token context.
+    const payments = await getMyPaymentsService(auth.userId);
+
+    res.status(200).json({
+      success: true,
+      message: "Payment history retrieved successfully.",
+      data: payments,
+    });
   } catch (error) {
     next(toHttpError(error));
   }
