@@ -1,0 +1,320 @@
+import mongoose from "mongoose";
+import { BatchModel } from "../batch/batch.model.js";
+import { OrderModel, type OrderDocument } from "../order/order.model.js";
+import { PaymentModel, type Payment } from "./payment.model.js";
+import {
+  SSLCommerzError,
+  validateSSLCommerzPayment,
+  type SSLCommerzValidationResult,
+} from "./sslcommerz.js";
+
+export type PaymentServiceErrorCode =
+  | "PAYMENT_INVALID_INPUT"
+  | "PAYMENT_ORDER_NOT_FOUND"
+  | "PAYMENT_VALIDATION_FAILED"
+  | "PAYMENT_CONFIGURATION_ERROR"
+  | "PAYMENT_GATEWAY_ERROR"
+  | "PAYMENT_NOT_ELIGIBLE"
+  | "PAYMENT_DATABASE_ERROR";
+
+export class PaymentServiceError extends Error {
+  readonly code: PaymentServiceErrorCode;
+
+  constructor(code: PaymentServiceErrorCode, message: string) {
+    super(message);
+    this.name = "PaymentServiceError";
+    this.code = code;
+  }
+}
+
+export interface ProcessPaymentSuccessInput {
+  valId: string;
+  tranId: string;
+}
+
+export interface ProcessPaymentSuccessResult {
+  order: OrderDocument;
+  alreadyProcessed: boolean;
+  stockReduced: boolean;
+  refundPending: boolean;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function getRequiredCallbackValue(
+  value: unknown,
+  fieldName: string,
+  maxLength: number
+): string {
+  if (typeof value !== "string") {
+    throw new PaymentServiceError(
+      "PAYMENT_INVALID_INPUT",
+      `Field '${fieldName}' must be a non-empty string.`
+    );
+  }
+
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    throw new PaymentServiceError(
+      "PAYMENT_INVALID_INPUT",
+      `Field '${fieldName}' is required.`
+    );
+  }
+
+  if (trimmed.length > maxLength) {
+    throw new PaymentServiceError(
+      "PAYMENT_INVALID_INPUT",
+      `Field '${fieldName}' cannot exceed ${maxLength} characters.`
+    );
+  }
+
+  return trimmed;
+}
+
+function parsePaymentSuccessInput(input: ProcessPaymentSuccessInput): {
+  valId: string;
+  tranId: string;
+} {
+  const rawInput: unknown = input;
+  if (!isRecord(rawInput)) {
+    throw new PaymentServiceError(
+      "PAYMENT_INVALID_INPUT",
+      "Invalid payment callback data."
+    );
+  }
+
+  return {
+    valId: getRequiredCallbackValue(rawInput.valId, "val_id", 120),
+    tranId: getRequiredCallbackValue(rawInput.tranId, "tran_id", 120),
+  };
+}
+
+function amountsMatch(first: number, second: number): boolean {
+  if (!Number.isFinite(first) || !Number.isFinite(second)) {
+    return false;
+  }
+
+  const firstCents = Math.round((first + Number.EPSILON) * 100);
+  const secondCents = Math.round((second + Number.EPSILON) * 100);
+
+  return firstCents === secondCents;
+}
+
+function mapGatewayError(error: unknown): PaymentServiceError {
+  if (error instanceof SSLCommerzError) {
+    if (error.code === "SSLCOMMERZ_CONFIG_ERROR") {
+      return new PaymentServiceError(
+        "PAYMENT_CONFIGURATION_ERROR",
+        "Payment service is not configured."
+      );
+    }
+
+    if (
+      error.code === "SSLCOMMERZ_VALIDATION_ERROR" ||
+      error.code === "SSLCOMMERZ_VALIDATION_FAILED"
+    ) {
+      return new PaymentServiceError(
+        "PAYMENT_VALIDATION_FAILED",
+        "Payment validation failed."
+      );
+    }
+
+    return new PaymentServiceError(
+      "PAYMENT_GATEWAY_ERROR",
+      "Unable to validate payment with SSLCommerz."
+    );
+  }
+
+  return new PaymentServiceError(
+    "PAYMENT_GATEWAY_ERROR",
+    "Unable to validate payment with SSLCommerz."
+  );
+}
+
+function normalizePaymentError(error: unknown): PaymentServiceError {
+  if (error instanceof PaymentServiceError) {
+    return error;
+  }
+
+  return new PaymentServiceError(
+    "PAYMENT_DATABASE_ERROR",
+    "Unable to process the payment."
+  );
+}
+
+function createValidPaymentRecord(
+  order: OrderDocument,
+  validated: SSLCommerzValidationResult
+): Omit<Payment, "createdAt"> {
+  const payment: Omit<Payment, "createdAt"> = {
+    orderId: order._id,
+    batchId: order.batchId,
+    tranId: order.tranId,
+    valId: validated.val_id,
+    amount: validated.amount,
+    currency: "BDT",
+    status: "VALID",
+    buyerEmail: order.buyerEmail,
+    operatorEmail: order.operatorEmail,
+    cropName: order.cropName,
+  };
+
+  if (validated.card_type !== undefined) {
+    payment.cardType = validated.card_type;
+  }
+
+  return payment;
+}
+
+export async function processPaymentSuccess(
+  input: ProcessPaymentSuccessInput
+): Promise<ProcessPaymentSuccessResult> {
+  const { valId, tranId } = parsePaymentSuccessInput(input);
+
+  let order: OrderDocument | null;
+  try {
+    order = await OrderModel.findOne({ tranId }).exec();
+  } catch (error) {
+    throw normalizePaymentError(error);
+  }
+
+  if (!order) {
+    throw new PaymentServiceError("PAYMENT_ORDER_NOT_FOUND", "Order not found.");
+  }
+
+  let validated: SSLCommerzValidationResult;
+  try {
+    validated = await validateSSLCommerzPayment(valId);
+  } catch (error) {
+    throw mapGatewayError(error);
+  }
+
+  if (
+    validated.status !== "VALID" ||
+    validated.val_id !== valId ||
+    validated.tran_id !== order.tranId ||
+    validated.currency !== "BDT" ||
+    !amountsMatch(validated.amount, order.totalAmount)
+  ) {
+    throw new PaymentServiceError(
+      "PAYMENT_VALIDATION_FAILED",
+      "Payment validation failed."
+    );
+  }
+
+  const orderId = order._id;
+
+  let session;
+  try {
+    session = await mongoose.connection.startSession();
+  } catch (error) {
+    throw normalizePaymentError(error);
+  }
+
+  try {
+    return await session.withTransaction(async () => {
+      const currentOrder = await OrderModel.findOne({
+        _id: orderId,
+        tranId,
+      })
+        .session(session)
+        .exec();
+
+      if (!currentOrder) {
+        throw new PaymentServiceError(
+          "PAYMENT_ORDER_NOT_FOUND",
+          "Order not found."
+        );
+      }
+
+      // Repeated callbacks must never deduct stock twice or create another
+      // payment record, and must never downgrade an already paid order.
+      if (currentOrder.paymentStatus === "paid") {
+        return {
+          order: currentOrder,
+          alreadyProcessed: true,
+          stockReduced: false,
+          refundPending: false,
+        };
+      }
+
+      if (currentOrder.paymentStatus === "refund_pending") {
+        return {
+          order: currentOrder,
+          alreadyProcessed: true,
+          stockReduced: false,
+          refundPending: true,
+        };
+      }
+
+      const existingValidPayment = await PaymentModel.findOne({
+        orderId: currentOrder._id,
+        tranId,
+        status: "VALID",
+      })
+        .session(session)
+        .exec();
+
+      if (existingValidPayment) {
+        return {
+          order: currentOrder,
+          alreadyProcessed: true,
+          stockReduced: false,
+          refundPending: currentOrder.status === "cancelled",
+        };
+      }
+
+      if (
+        currentOrder.status !== "pending" ||
+        currentOrder.paymentStatus !== "unpaid"
+      ) {
+        throw new PaymentServiceError(
+          "PAYMENT_NOT_ELIGIBLE",
+          "Order is not eligible for payment processing."
+        );
+      }
+
+      const updatedBatch = await BatchModel.findOneAndUpdate(
+        {
+          _id: currentOrder.batchId,
+          status: "open",
+          availableKg: { $gte: currentOrder.quantityKg },
+        },
+        { $inc: { availableKg: -currentOrder.quantityKg } },
+        { new: true, session }
+      ).exec();
+
+      const stockReduced = updatedBatch !== null;
+
+      if (stockReduced) {
+        currentOrder.status = "confirmed";
+        currentOrder.paymentStatus = "paid";
+      } else {
+        currentOrder.status = "cancelled";
+        currentOrder.paymentStatus = "refund_pending";
+      }
+
+      await currentOrder.save({ session });
+
+      const payment = createValidPaymentRecord(currentOrder, validated);
+      await new PaymentModel(payment).save({ session });
+
+      return {
+        order: currentOrder,
+        alreadyProcessed: false,
+        stockReduced,
+        refundPending: !stockReduced,
+      };
+    });
+  } catch (error) {
+    if (error instanceof PaymentServiceError) {
+      throw error;
+    }
+
+    throw normalizePaymentError(error);
+  } finally {
+    await session.endSession();
+  }
+}

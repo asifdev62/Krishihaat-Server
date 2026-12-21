@@ -1,6 +1,7 @@
 export type SSLCommerzErrorCode =
   | "SSLCOMMERZ_CONFIG_ERROR"
   | "SSLCOMMERZ_VALIDATION_ERROR"
+  | "SSLCOMMERZ_VALIDATION_FAILED"
   | "SSLCOMMERZ_NETWORK_ERROR"
   | "SSLCOMMERZ_RESPONSE_ERROR";
 
@@ -38,6 +39,24 @@ export interface SSLCommerzInitResult {
   sessionkey?: string;
 }
 
+export interface SSLCommerzValidationResult {
+  status: "VALID";
+  tran_id: string;
+  val_id: string;
+  amount: number;
+  currency: string;
+  card_type?: string;
+}
+
+interface SSLCommerzValidationResponse {
+  status?: unknown;
+  tran_id?: unknown;
+  val_id?: unknown;
+  amount?: unknown;
+  currency?: unknown;
+  card_type?: unknown;
+}
+
 interface SSLCommerzConfig {
   storeId: string;
   storePassword: string;
@@ -53,6 +72,7 @@ interface SSLCommerzGatewayResponse {
 const SANDBOX_BASE_URL = "https://sandbox.sslcommerz.com";
 const PRODUCTION_BASE_URL = "https://securepay.sslcommerz.com";
 const INITIALIZE_PATH = "/gwprocess/v4/api.php";
+const VALIDATION_PATH = "/validator/api/validationserverAPI.php";
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function getRequiredEnv(name: string): string {
@@ -265,6 +285,138 @@ function isValidHttpsUrl(value: unknown): value is string {
   } catch {
     return false;
   }
+}
+
+function getGatewayString(
+  payload: Record<string, unknown>,
+  fieldName: string
+): string {
+  const value = payload[fieldName];
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_RESPONSE_ERROR",
+      `SSLCommerz validation response is missing '${fieldName}'.`
+    );
+  }
+
+  return value.trim();
+}
+
+function parseGatewayAmount(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+
+  if (typeof value === "string" && value.trim().length > 0) {
+    const parsed = Number(value.trim());
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+
+  throw new SSLCommerzError(
+    "SSLCOMMERZ_VALIDATION_FAILED",
+    "SSLCommerz validation response contains an invalid amount."
+  );
+}
+
+export async function validateSSLCommerzPayment(
+  valId: string
+): Promise<SSLCommerzValidationResult> {
+  const normalizedValId = getNonEmptyString(valId, "val_id", 120);
+  const config = getConfig();
+  const baseUrl = config.isSandbox
+    ? SANDBOX_BASE_URL
+    : PRODUCTION_BASE_URL;
+  const params = new URLSearchParams({
+    val_id: normalizedValId,
+    store_id: config.storeId,
+    store_passwd: config.storePassword,
+    format: "json",
+  });
+  const endpoint = `${baseUrl}${VALIDATION_PATH}?${params.toString()}`;
+
+  let response: Response;
+  try {
+    response = await fetch(endpoint, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+      },
+    });
+  } catch {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_NETWORK_ERROR",
+      "Unable to reach the SSLCommerz validation service."
+    );
+  }
+
+  if (!response.ok) {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_RESPONSE_ERROR",
+      "SSLCommerz validation service returned an unsuccessful HTTP response."
+    );
+  }
+
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_RESPONSE_ERROR",
+      "SSLCommerz validation service returned an invalid JSON response."
+    );
+  }
+
+  if (!isRecord(payload)) {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_RESPONSE_ERROR",
+      "SSLCommerz validation service returned an invalid response."
+    );
+  }
+
+  const validationResponse = payload as SSLCommerzValidationResponse;
+  if (validationResponse.status !== "VALID") {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_VALIDATION_FAILED",
+      "SSLCommerz payment validation was not successful."
+    );
+  }
+
+  const responseValId = getGatewayString(payload, "val_id");
+  if (responseValId !== normalizedValId) {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_VALIDATION_FAILED",
+      "SSLCommerz validation response does not match the requested validation ID."
+    );
+  }
+
+  const tranId = getGatewayString(payload, "tran_id");
+  const amount = parseGatewayAmount(payload.amount);
+  const currency = getGatewayString(payload, "currency").toUpperCase();
+  if (currency !== "BDT") {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_VALIDATION_FAILED",
+      "SSLCommerz validation response does not use BDT currency."
+    );
+  }
+
+  const result: SSLCommerzValidationResult = {
+    status: "VALID",
+    tran_id: tranId,
+    val_id: responseValId,
+    amount,
+    currency,
+  };
+
+  if (typeof payload.card_type === "string") {
+    const cardType = payload.card_type.trim();
+    if (cardType.length > 0) {
+      result.card_type = cardType;
+    }
+  }
+
+  return result;
 }
 
 export async function initiateSSLCommerzPayment(
