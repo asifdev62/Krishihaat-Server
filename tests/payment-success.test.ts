@@ -511,6 +511,29 @@ test("validateSSLCommerzPayment returns a validated payment and uses URLSearchPa
   assert.equal(requestedMethod, "GET");
 });
 
+test("validateSSLCommerzPayment accepts VALIDATED and normalizes it to VALID", async () => {
+  globalThis.fetch = (async () =>
+    jsonResponse({
+      status: "VALIDATED",
+      tran_id: "KH-TEST-TRAN-1",
+      val_id: "VAL-TEST-123",
+      amount: "1050.00",
+      currency: "BDT",
+      card_type: "bKash",
+    })) as typeof fetch;
+
+  const result = await validateSSLCommerzPayment("VAL-TEST-123");
+
+  assert.deepEqual(result, {
+    status: "VALID",
+    tran_id: "KH-TEST-TRAN-1",
+    val_id: "VAL-TEST-123",
+    amount: 1050,
+    currency: "BDT",
+    card_type: "bKash",
+  });
+});
+
 test("validateSSLCommerzPayment uses the production endpoint when sandbox is disabled", async () => {
   process.env.SSLCOMMERZ_IS_SANDBOX = "false";
   let requestedOrigin: string | undefined;
@@ -548,6 +571,26 @@ test("validateSSLCommerzPayment rejects an invalid gateway status", async () => 
       error instanceof SSLCommerzError &&
       error.code === "SSLCOMMERZ_VALIDATION_FAILED"
   );
+});
+
+test("validateSSLCommerzPayment rejects unexpected validation statuses", async () => {
+  for (const status of ["INVALID_TRANSACTION", "CANCELLED", "VALIDATED "]) {
+    globalThis.fetch = (async () =>
+      jsonResponse({
+        status,
+        tran_id: "KH-TEST-TRAN-1",
+        val_id: "VAL-TEST-123",
+        amount: "1050.00",
+        currency: "BDT",
+      })) as typeof fetch;
+
+    await assert.rejects(
+      validateSSLCommerzPayment("VAL-TEST-123"),
+      (error: unknown) =>
+        error instanceof SSLCommerzError &&
+        error.code === "SSLCOMMERZ_VALIDATION_FAILED"
+    );
+  }
 });
 
 test("validateSSLCommerzPayment rejects non-BDT currency", async () => {
@@ -684,6 +727,29 @@ test("processPaymentSuccess confirms order, deducts stock atomically and saves a
       cropName: order.cropName,
     }
   );
+});
+
+test("processPaymentSuccess accepts a first success callback with VALIDATED", async () => {
+  const { order, batch } = addOrderWithBatch();
+  globalThis.fetch = (async () =>
+    jsonResponse(
+      createValidGatewayPayload(order, { status: "VALIDATED" })
+    )) as typeof fetch;
+
+  const result = await processPaymentSuccess({
+    valId: "VAL-TEST-123",
+    tranId: order.tranId,
+  });
+
+  assert.equal(result.alreadyProcessed, false);
+  assert.equal(result.stockReduced, true);
+  assert.equal(result.refundPending, false);
+  assert.equal(committedState.orders.get(String(order._id))?.status, "confirmed");
+  assert.equal(committedState.orders.get(String(order._id))?.paymentStatus, "paid");
+  assert.equal(committedState.batches.get(String(batch._id))?.availableKg, 90);
+  assert.equal(committedState.payments.length, 1);
+  assert.equal(committedState.payments[0].status, "VALID");
+  assert.equal(committedState.payments[0].valId, "VAL-TEST-123");
 });
 
 test("processPaymentSuccess rejects an invalid payment status without changing order or stock", async () => {
@@ -878,6 +944,45 @@ test("duplicate success callbacks do not deduct stock twice or create duplicate 
   assert.equal(duplicate.alreadyProcessed, true);
   assert.equal(duplicate.stockReduced, false);
   assert.equal(duplicate.refundPending, false);
+  assert.equal(committedState.orders.get(String(order._id))?.status, "confirmed");
+  assert.equal(committedState.orders.get(String(order._id))?.paymentStatus, "paid");
+  assert.equal(committedState.batches.get(String(batch._id))?.availableKg, 90);
+  assert.equal(committedState.payments.length, 1);
+});
+
+test("duplicate success callbacks with VALIDATED remain idempotent", async () => {
+  const { order, batch } = addOrderWithBatch();
+  let validationCalls = 0;
+
+  globalThis.fetch = (async () => {
+    validationCalls += 1;
+    return jsonResponse(
+      createValidGatewayPayload(order, {
+        status: validationCalls === 1 ? "VALID" : "VALIDATED",
+      })
+    );
+  }) as typeof fetch;
+
+  const first = await processPaymentSuccess({
+    valId: "VAL-TEST-123",
+    tranId: order.tranId,
+  });
+
+  assert.equal(first.alreadyProcessed, false);
+  assert.equal(first.stockReduced, true);
+  assert.equal(first.refundPending, false);
+  assert.equal(validationCalls, 1);
+  assert.equal(committedState.batches.get(String(batch._id))?.availableKg, 90);
+
+  const duplicate = await processPaymentSuccess({
+    valId: "VAL-TEST-123",
+    tranId: order.tranId,
+  });
+
+  assert.equal(duplicate.alreadyProcessed, true);
+  assert.equal(duplicate.stockReduced, false);
+  assert.equal(duplicate.refundPending, false);
+  assert.equal(validationCalls, 2);
   assert.equal(committedState.orders.get(String(order._id))?.status, "confirmed");
   assert.equal(committedState.orders.get(String(order._id))?.paymentStatus, "paid");
   assert.equal(committedState.batches.get(String(batch._id))?.availableKg, 90);

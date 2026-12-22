@@ -75,6 +75,12 @@ const INITIALIZE_PATH = "/gwprocess/v4/api.php";
 const VALIDATION_PATH = "/validator/api/validationserverAPI.php";
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+function isSuccessfulValidationStatus(
+  value: unknown
+): value is "VALID" | "VALIDATED" {
+  return value === "VALID" || value === "VALIDATED";
+}
+
 function getRequiredEnv(name: string): string {
   const value = process.env[name]?.trim();
   if (!value) {
@@ -376,7 +382,10 @@ export async function validateSSLCommerzPayment(
   }
 
   const validationResponse = payload as SSLCommerzValidationResponse;
-  if (validationResponse.status !== "VALID") {
+  // SSLCommerz returns "VALID" for the first successful validation and
+  // "VALIDATED" when the same transaction is validated again. Normalize both
+  // to the internal successful status so duplicate callbacks remain idempotent.
+  if (!isSuccessfulValidationStatus(validationResponse.status)) {
     throw new SSLCommerzError(
       "SSLCOMMERZ_VALIDATION_FAILED",
       "SSLCommerz payment validation was not successful."
