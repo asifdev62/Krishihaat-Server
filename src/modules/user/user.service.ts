@@ -34,6 +34,7 @@ export interface AdminUserSummary {
   name: string | null;
   email: string | null;
   image: string | null;
+  district: string | null;
   role: UserRole;
   isVerified: boolean;
   createdAt: Date | null;
@@ -54,6 +55,7 @@ interface AdminUserRecord {
   name?: unknown;
   email?: unknown;
   image?: unknown;
+  district?: unknown;
   role?: unknown;
   isVerified?: unknown;
   createdAt?: unknown;
@@ -65,6 +67,7 @@ const SAFE_USER_SELECTION = {
   name: 1,
   email: 1,
   image: 1,
+  district: 1,
   role: 1,
   isVerified: 1,
   createdAt: 1,
@@ -103,6 +106,7 @@ function toAdminUserSummary(user: AdminUserRecord): AdminUserSummary {
     name: toNullableString(user.name),
     email: toNullableString(user.email),
     image: toNullableString(user.image),
+    district: toNullableString(user.district),
     role: isUserRole(user.role) ? user.role : "user",
     isVerified: user.isVerified === true,
     createdAt: toNullableDate(user.createdAt),

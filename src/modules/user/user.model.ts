@@ -10,6 +10,7 @@ export interface User {
   email?: string;
   emailVerified?: boolean;
   image?: string | null;
+  district?: string | null;
   role?: UserRole | null;
   isVerified?: boolean | null;
   createdAt?: Date;

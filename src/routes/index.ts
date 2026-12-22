@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { adminRouter } from "../modules/admin/admin.route.js";
 import { batchRouter } from "../modules/batch/batch.route.js";
 import { cropRouter } from "../modules/crop/crop.route.js";
 import { operatorRouter } from "../modules/operator/operator.route.js";
@@ -18,3 +19,4 @@ apiRouter.use("/orders", orderRouter);
 apiRouter.use("/payments", paymentRouter);
 apiRouter.use("/admin/payments", adminPaymentRouter);
 apiRouter.use("/admin/users", adminUserRouter);
+apiRouter.use("/admin", adminRouter);

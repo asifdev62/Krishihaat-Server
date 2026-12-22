@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "test": "node --import tsx --test tests/payment-success.test.ts tests/payment-fail.test.ts tests/payment-cancel.test.ts tests/payment-history.test.ts tests/payment-admin.test.ts tests/operator.test.ts tests/batch-lifecycle.test.ts",
+    "test": "node --import tsx --test tests/payment-success.test.ts tests/payment-fail.test.ts tests/payment-cancel.test.ts tests/payment-history.test.ts tests/payment-admin.test.ts tests/operator.test.ts tests/batch-lifecycle.test.ts tests/admin.test.ts tests/crop-delete.test.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc",
     "start": "node dist/server.js"

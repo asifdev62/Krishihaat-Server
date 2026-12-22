@@ -1,9 +1,11 @@
-import mongoose from "mongoose";
+import mongoose, { Types } from "mongoose";
+import { BatchModel } from "../batch/batch.model.js";
 import { CropModel, type Crop, type CropDocument } from "./crop.model.js";
 
 export type CropServiceErrorCode =
   | "CROP_INVALID_ID"
   | "CROP_NOT_FOUND"
+  | "CROP_IN_USE"
   | "CROP_DUPLICATE_NAME"
   | "CROP_DUPLICATE_SLUG"
   | "CROP_DUPLICATE"
@@ -308,14 +310,48 @@ export async function updateCrop(
 export async function deleteCrop(id: string): Promise<CropDocument> {
   assertValidCropId(id);
 
+  let session;
   try {
-    // Batch reference protection belongs to a later service implementation.
-    const crop = await CropModel.findByIdAndDelete(id).exec();
-    if (!crop) {
-      throw notFoundError();
-    }
-    return crop;
+    session = await mongoose.connection.startSession();
   } catch (error) {
     throw normalizeCropError(error);
+  }
+
+  try {
+    return await session.withTransaction(async () => {
+      const crop = await CropModel.findById(id)
+        .session(session)
+        .select({ _id: 1 })
+        .lean<{ _id: Types.ObjectId } | null>();
+
+      if (!crop) {
+        throw notFoundError();
+      }
+
+      const referencingBatch = await BatchModel.findOne({ cropId: crop._id })
+        .session(session)
+        .select({ _id: 1 })
+        .lean<{ _id: Types.ObjectId } | null>();
+
+      if (referencingBatch) {
+        throw new CropServiceError(
+          "CROP_IN_USE",
+          "Cannot delete a crop that is in use by existing batches."
+        );
+      }
+
+      const deleted = await CropModel.findByIdAndDelete(id)
+        .session(session)
+        .exec();
+      if (!deleted) {
+        throw notFoundError();
+      }
+
+      return deleted;
+    });
+  } catch (error) {
+    throw normalizeCropError(error);
+  } finally {
+    await session.endSession();
   }
 }
