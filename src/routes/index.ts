@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { batchRouter } from "../modules/batch/batch.route.js";
 import { cropRouter } from "../modules/crop/crop.route.js";
+import { operatorRouter } from "../modules/operator/operator.route.js";
 import { orderRouter } from "../modules/order/order.route.js";
 import {
   adminPaymentRouter,
@@ -12,6 +13,7 @@ export const apiRouter = Router();
 
 apiRouter.use("/crops", cropRouter);
 apiRouter.use("/batches", batchRouter);
+apiRouter.use("/operator", operatorRouter);
 apiRouter.use("/orders", orderRouter);
 apiRouter.use("/payments", paymentRouter);
 apiRouter.use("/admin/payments", adminPaymentRouter);

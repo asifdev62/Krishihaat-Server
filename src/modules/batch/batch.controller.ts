@@ -1,6 +1,12 @@
 import type { NextFunction, Request, Response } from "express";
-import { Types } from "mongoose";
-import { UserModel } from "../user/user.model.js";
+import {
+  OperatorContextError,
+  resolveVerifiedOperator,
+} from "../operator/operator.context.js";
+import {
+  BATCH_STATUSES,
+  type BatchStatus,
+} from "./batch.model.js";
 import {
   BATCH_SORT_OPTIONS,
   BatchServiceError,
@@ -8,15 +14,15 @@ import {
   deleteBatch as deleteBatchService,
   getAllBatches as getAllBatchesService,
   getBatchById as getBatchByIdService,
+  getBatchOrders as getBatchOrdersService,
   updateBatch as updateBatchService,
+  updateBatchStatus as updateBatchStatusService,
   type BatchServiceErrorCode,
   type BatchSortOption,
   type CreateBatchInput,
   type GetBatchesFilters,
   type UpdateBatchInput,
 } from "./batch.service.js";
-
-const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
 
 const BATCH_ERROR_STATUS: Record<BatchServiceErrorCode, number> = {
   BATCH_INVALID_ID: 400,
@@ -25,6 +31,8 @@ const BATCH_ERROR_STATUS: Record<BatchServiceErrorCode, number> = {
   CROP_NOT_FOUND: 404,
   CROP_INACTIVE: 400,
   BATCH_NOT_OPEN: 409,
+  BATCH_INVALID_TRANSITION: 409,
+  BATCH_HAS_CONFIRMED_ORDERS: 409,
   BATCH_VALIDATION_ERROR: 400,
   BATCH_DATABASE_ERROR: 500,
 };
@@ -39,15 +47,6 @@ class BatchHttpError extends Error {
   }
 }
 
-interface OperatorDbRecord {
-  _id: Types.ObjectId;
-  name?: unknown;
-  email?: unknown;
-  role?: unknown;
-  isVerified?: unknown;
-  farmName?: unknown;
-}
-
 interface VerifiedOperatorIdentity {
   email: string;
   name?: string;
@@ -57,6 +56,10 @@ interface VerifiedOperatorIdentity {
 function toHttpError(error: unknown): BatchHttpError {
   if (error instanceof BatchHttpError) {
     return error;
+  }
+
+  if (error instanceof OperatorContextError) {
+    return new BatchHttpError(error.status, error.message);
   }
 
   if (error instanceof BatchServiceError) {
@@ -82,15 +85,6 @@ function isBatchSortOption(value: unknown): value is BatchSortOption {
     typeof value === "string" &&
     (BATCH_SORT_OPTIONS as readonly string[]).includes(value)
   );
-}
-
-function getNonEmptyString(value: unknown): string | undefined {
-  if (typeof value !== "string") {
-    return undefined;
-  }
-
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function parseStringFilter(
@@ -208,66 +202,6 @@ function getBatchIdParam(req: Request): string {
   return id;
 }
 
-async function resolveVerifiedOperator(
-  req: Request
-): Promise<VerifiedOperatorIdentity> {
-  const auth = req.auth;
-
-  if (!auth) {
-    throw new BatchHttpError(401, "Authentication is required.");
-  }
-
-  if (auth.role !== "operator" || auth.isVerified !== true) {
-    throw new BatchHttpError(
-      403,
-      "Only verified operators can perform this action."
-    );
-  }
-
-  if (
-    !OBJECT_ID_PATTERN.test(auth.userId) ||
-    !Types.ObjectId.isValid(auth.userId)
-  ) {
-    throw new BatchHttpError(401, "Authentication failed.");
-  }
-
-  const operator = await UserModel.findById(new Types.ObjectId(auth.userId))
-    .select({
-      _id: 1,
-      name: 1,
-      email: 1,
-      role: 1,
-      isVerified: 1,
-      farmName: 1,
-    })
-    .lean<OperatorDbRecord | null>();
-
-  if (!operator) {
-    throw new BatchHttpError(401, "Authentication failed.");
-  }
-
-  if (operator.role !== "operator" || operator.isVerified !== true) {
-    throw new BatchHttpError(
-      403,
-      "Only verified operators can perform this action."
-    );
-  }
-
-  const email = getNonEmptyString(operator.email)?.toLowerCase();
-  if (!email) {
-    throw new BatchHttpError(
-      400,
-      "Operator account is missing a valid email address."
-    );
-  }
-
-  return {
-    email,
-    name: getNonEmptyString(operator.name),
-    farmName: getNonEmptyString(operator.farmName),
-  };
-}
-
 function buildCreateBatchInput(
   body: unknown,
   operator: VerifiedOperatorIdentity
@@ -330,6 +264,33 @@ function buildUpdateBatchInput(body: unknown): UpdateBatchInput {
   }
 
   return input as UpdateBatchInput;
+}
+
+function parseBatchStatusBody(body: unknown): BatchStatus {
+  if (!isRecord(body)) {
+    throw new BatchHttpError(
+      400,
+      `Field 'status' must be one of: ${BATCH_STATUSES.join(", ")}.`
+    );
+  }
+
+  const status = body.status;
+  if (typeof status !== "string") {
+    throw new BatchHttpError(
+      400,
+      `Field 'status' must be one of: ${BATCH_STATUSES.join(", ")}.`
+    );
+  }
+
+  const normalized = status.trim();
+  if (!(BATCH_STATUSES as readonly string[]).includes(normalized)) {
+    throw new BatchHttpError(
+      400,
+      `Field 'status' must be one of: ${BATCH_STATUSES.join(", ")}.`
+    );
+  }
+
+  return normalized as BatchStatus;
 }
 
 function assertBatchOwnership(
@@ -431,6 +392,54 @@ export async function updateBatch(
       success: true,
       message: "Batch updated successfully.",
       data: batch,
+    });
+  } catch (error) {
+    next(toHttpError(error));
+  }
+}
+
+export async function updateBatchStatus(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const operator = await resolveVerifiedOperator(req);
+    const batchId = getBatchIdParam(req);
+    const existing = await getBatchByIdService(batchId);
+
+    assertBatchOwnership(existing.operatorEmail, operator.email);
+
+    const status = parseBatchStatusBody(req.body);
+    const batch = await updateBatchStatusService(batchId, status);
+
+    res.status(200).json({
+      success: true,
+      message: "Batch status updated successfully.",
+      data: batch,
+    });
+  } catch (error) {
+    next(toHttpError(error));
+  }
+}
+
+export async function getBatchOrders(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const operator = await resolveVerifiedOperator(req);
+    const batch = await getBatchByIdService(getBatchIdParam(req));
+
+    assertBatchOwnership(batch.operatorEmail, operator.email);
+
+    const result = await getBatchOrdersService(batch);
+
+    res.status(200).json({
+      success: true,
+      message: "Batch orders retrieved successfully.",
+      data: result,
     });
   } catch (error) {
     next(toHttpError(error));

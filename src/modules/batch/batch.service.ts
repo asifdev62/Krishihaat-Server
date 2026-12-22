@@ -1,6 +1,12 @@
 import mongoose, { Types, type QueryFilter } from "mongoose";
 import { CropModel } from "../crop/crop.model.js";
 import {
+  OrderModel,
+  type OrderStatus,
+  type PaymentStatus,
+} from "../order/order.model.js";
+import { PaymentModel } from "../payment/payment.model.js";
+import {
   BATCH_STATUSES,
   BatchModel,
   type Batch,
@@ -15,6 +21,8 @@ export type BatchServiceErrorCode =
   | "CROP_NOT_FOUND"
   | "CROP_INACTIVE"
   | "BATCH_NOT_OPEN"
+  | "BATCH_INVALID_TRANSITION"
+  | "BATCH_HAS_CONFIRMED_ORDERS"
   | "BATCH_VALIDATION_ERROR"
   | "BATCH_DATABASE_ERROR";
 
@@ -92,11 +100,53 @@ export interface PaginatedBatchesResult {
   limit: number;
 }
 
+export interface BatchOrderDetail {
+  _id: string;
+  buyerName: string;
+  buyerPhone: string;
+  deliveryDistrict: string;
+  deliveryAddress: string;
+  quantityKg: number;
+  totalAmount: number;
+  status: OrderStatus;
+  paymentStatus: PaymentStatus;
+  createdAt: Date;
+}
+
+export interface BatchOrdersSummary {
+  totalOrders: number;
+  totalKgSold: number;
+  remainingKg: number;
+  revenue: number;
+}
+
+export interface BatchOrdersResult {
+  orders: BatchOrderDetail[];
+  summary: BatchOrdersSummary;
+}
+
 interface CropLookupRecord {
   _id: Types.ObjectId;
   name: string;
   category: string;
   isActive: boolean;
+}
+
+interface BatchOrderRecord {
+  _id: Types.ObjectId;
+  buyerName: string;
+  buyerPhone: string;
+  deliveryDistrict: string;
+  deliveryAddress: string;
+  quantityKg: number;
+  totalAmount: number;
+  status: OrderStatus;
+  paymentStatus: PaymentStatus;
+  createdAt: Date;
+}
+
+interface BatchPaymentRevenueRecord {
+  revenue?: unknown;
 }
 
 const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
@@ -120,6 +170,20 @@ function isBatchStatus(value: unknown): value is BatchStatus {
     typeof value === "string" &&
     (BATCH_STATUSES as readonly string[]).includes(value)
   );
+}
+
+const ALLOWED_BATCH_STATUS_TRANSITIONS: Record<BatchStatus, BatchStatus[]> = {
+  open: ["dispatched", "cancelled"],
+  dispatched: ["delivered"],
+  delivered: [],
+  cancelled: [],
+};
+
+function isAllowedBatchStatusTransition(
+  from: BatchStatus,
+  to: BatchStatus
+): boolean {
+  return ALLOWED_BATCH_STATUS_TRANSITIONS[from].includes(to);
 }
 
 function isBatchSortOption(value: unknown): value is BatchSortOption {
@@ -516,33 +580,233 @@ export async function updateBatch(
   }
 }
 
-export async function deleteBatch(id: string): Promise<BatchDocument> {
+export async function updateBatchStatus(
+  id: string,
+  targetStatus: BatchStatus
+): Promise<BatchDocument> {
   assertValidBatchId(id);
 
+  if (!isBatchStatus(targetStatus)) {
+    throw new BatchServiceError(
+      "BATCH_VALIDATION_ERROR",
+      `Status must be one of: ${BATCH_STATUSES.join(", ")}.`
+    );
+  }
+
+  let session;
   try {
-    // Order reference protection belongs to a later task once the Order module exists.
-    const deleted = await BatchModel.findOneAndDelete({
-      _id: id,
-      status: "open",
-    }).exec();
+    session = await mongoose.connection.startSession();
+  } catch (error) {
+    throw normalizeBatchError(error);
+  }
 
-    if (!deleted) {
-      const existing = await BatchModel.findById(id)
-        .select({ _id: 1 })
-        .lean<{ _id: Types.ObjectId } | null>();
-
-      if (!existing) {
+  try {
+    return await session.withTransaction(async () => {
+      const batch = await BatchModel.findById(id).session(session).exec();
+      if (!batch) {
         throw batchNotFoundError();
       }
 
-      throw new BatchServiceError(
-        "BATCH_NOT_OPEN",
-        "Only open batches can be deleted."
-      );
-    }
+      const currentStatus = batch.status;
+      if (!isAllowedBatchStatusTransition(currentStatus, targetStatus)) {
+        throw new BatchServiceError(
+          "BATCH_INVALID_TRANSITION",
+          `Cannot change batch status from '${currentStatus}' to '${targetStatus}'.`
+        );
+      }
 
-    return deleted;
+      const updated = await BatchModel.findOneAndUpdate(
+        { _id: batch._id, status: currentStatus },
+        { $set: { status: targetStatus } },
+        { new: true, runValidators: true, session }
+      ).exec();
+
+      if (!updated) {
+        throw new BatchServiceError(
+          "BATCH_INVALID_TRANSITION",
+          "Batch status changed concurrently. Please refresh and try again."
+        );
+      }
+
+      if (currentStatus === "open" && targetStatus === "dispatched") {
+        await OrderModel.updateMany(
+          { batchId: batch._id, status: "confirmed" },
+          { $set: { status: "dispatched" } },
+          { session }
+        ).exec();
+      } else if (currentStatus === "open" && targetStatus === "cancelled") {
+        await OrderModel.updateMany(
+          { batchId: batch._id, status: "confirmed" },
+          {
+            $set: {
+              status: "cancelled",
+              paymentStatus: "refund_pending",
+            },
+          },
+          { session }
+        ).exec();
+      } else if (
+        currentStatus === "dispatched" &&
+        targetStatus === "delivered"
+      ) {
+        await OrderModel.updateMany(
+          { batchId: batch._id, status: "dispatched" },
+          { $set: { status: "delivered" } },
+          { session }
+        ).exec();
+      }
+
+      return updated;
+    });
   } catch (error) {
     throw normalizeBatchError(error);
+  } finally {
+    await session.endSession();
+  }
+}
+
+export async function getBatchOrders(
+  batch: BatchDocument
+): Promise<BatchOrdersResult> {
+  try {
+    const [orderRecords, paymentSummary] = await Promise.all([
+      OrderModel.find({ batchId: batch._id })
+        .select({
+          _id: 1,
+          buyerName: 1,
+          buyerPhone: 1,
+          deliveryDistrict: 1,
+          deliveryAddress: 1,
+          quantityKg: 1,
+          totalAmount: 1,
+          status: 1,
+          paymentStatus: 1,
+          createdAt: 1,
+        })
+        .sort({ createdAt: -1, _id: -1 })
+        .lean<BatchOrderRecord[]>(),
+      PaymentModel.aggregate<BatchPaymentRevenueRecord>([
+        {
+          $match: {
+            batchId: batch._id,
+            status: "VALID",
+          },
+        },
+        {
+          $group: {
+            _id: null,
+            revenue: { $sum: "$amount" },
+          },
+        },
+      ]),
+    ]);
+
+    const orders: BatchOrderDetail[] = orderRecords.map((order) => ({
+      _id: order._id.toHexString(),
+      buyerName: order.buyerName,
+      buyerPhone: order.buyerPhone,
+      deliveryDistrict: order.deliveryDistrict,
+      deliveryAddress: order.deliveryAddress,
+      quantityKg: order.quantityKg,
+      totalAmount: order.totalAmount,
+      status: order.status,
+      paymentStatus: order.paymentStatus,
+      createdAt: order.createdAt,
+    }));
+
+    const totalKgSold = orderRecords.reduce((total, order) => {
+      if (
+        order.paymentStatus === "paid" &&
+        typeof order.quantityKg === "number" &&
+        Number.isFinite(order.quantityKg)
+      ) {
+        return total + order.quantityKg;
+      }
+
+      return total;
+    }, 0);
+
+    const revenueValue = paymentSummary[0]?.revenue;
+    const revenue =
+      typeof revenueValue === "number" && Number.isFinite(revenueValue)
+        ? revenueValue
+        : 0;
+
+    return {
+      orders,
+      summary: {
+        totalOrders: orderRecords.length,
+        totalKgSold,
+        remainingKg: batch.availableKg,
+        revenue,
+      },
+    };
+  } catch (error) {
+    throw normalizeBatchError(error);
+  }
+}
+
+export async function deleteBatch(id: string): Promise<BatchDocument> {
+  assertValidBatchId(id);
+
+  let session;
+  try {
+    session = await mongoose.connection.startSession();
+  } catch (error) {
+    throw normalizeBatchError(error);
+  }
+
+  try {
+    return await session.withTransaction(async () => {
+      const batch = await BatchModel.findById(id).session(session).exec();
+      if (!batch) {
+        throw batchNotFoundError();
+      }
+
+      if (batch.status !== "open") {
+        throw new BatchServiceError(
+          "BATCH_NOT_OPEN",
+          "Only open batches can be deleted."
+        );
+      }
+
+      // Confirmed orders represent paid, active sales and must always block
+      // deletion. The check and delete share a transaction so a concurrent
+      // payment confirmation cannot slip in between them.
+      const confirmedOrder = await OrderModel.findOne({
+        batchId: batch._id,
+        status: "confirmed",
+      })
+        .session(session)
+        .select({ _id: 1 })
+        .lean<{ _id: Types.ObjectId } | null>();
+
+      if (confirmedOrder) {
+        throw new BatchServiceError(
+          "BATCH_HAS_CONFIRMED_ORDERS",
+          "Cannot delete a batch that has confirmed orders."
+        );
+      }
+
+      const deleted = await BatchModel.findOneAndDelete({
+        _id: batch._id,
+        status: "open",
+      })
+        .session(session)
+        .exec();
+
+      if (!deleted) {
+        throw new BatchServiceError(
+          "BATCH_NOT_OPEN",
+          "Only open batches can be deleted."
+        );
+      }
+
+      return deleted;
+    });
+  } catch (error) {
+    throw normalizeBatchError(error);
+  } finally {
+    await session.endSession();
   }
 }
