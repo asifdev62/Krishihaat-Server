@@ -1,3 +1,8 @@
+import {
+  SSLCOMMERZ_TRANSACTION_ID_MAX_LENGTH,
+  isValidStoredTransactionId,
+} from "./transaction-id.js";
+
 export type SSLCommerzErrorCode =
   | "SSLCOMMERZ_CONFIG_ERROR"
   | "SSLCOMMERZ_VALIDATION_ERROR"
@@ -101,6 +106,24 @@ const TRANSACTION_QUERY_STATUSES: readonly SSLCommerzTransactionQueryStatus[] = 
   "CANCELLED",
 ];
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export const SSLCOMMERZ_MIN_AMOUNT_BDT = 10;
+export const SSLCOMMERZ_MAX_AMOUNT_BDT = 500000;
+const MIN_AMOUNT_CENTS = SSLCOMMERZ_MIN_AMOUNT_BDT * 100;
+const MAX_AMOUNT_CENTS = SSLCOMMERZ_MAX_AMOUNT_BDT * 100;
+
+export function isValidSSLCommerzAmount(value: unknown): value is number {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return false;
+  }
+
+  const amountCents = Math.round((value + Number.EPSILON) * 100);
+  return (
+    Number.isFinite(amountCents) &&
+    amountCents >= MIN_AMOUNT_CENTS &&
+    amountCents <= MAX_AMOUNT_CENTS
+  );
+}
 
 function isSuccessfulValidationStatus(
   value: unknown
@@ -208,14 +231,10 @@ function validateInput(input: SSLCommerzInitInput): void {
     );
   }
 
-  if (
-    typeof input.total_amount !== "number" ||
-    !Number.isFinite(input.total_amount) ||
-    input.total_amount <= 0
-  ) {
+  if (!isValidSSLCommerzAmount(input.total_amount)) {
     throw new SSLCommerzError(
       "SSLCOMMERZ_VALIDATION_ERROR",
-      "Payment amount must be a positive finite number."
+      `Payment amount must be between ${SSLCOMMERZ_MIN_AMOUNT_BDT.toFixed(2)} and ${SSLCOMMERZ_MAX_AMOUNT_BDT.toFixed(2)} BDT.`
     );
   }
 
@@ -227,7 +246,11 @@ function validateInput(input: SSLCommerzInitInput): void {
     );
   }
 
-  getNonEmptyString(input.tran_id, "tran_id", 120);
+  getNonEmptyString(
+    input.tran_id,
+    "tran_id",
+    SSLCOMMERZ_TRANSACTION_ID_MAX_LENGTH
+  );
   getNonEmptyString(input.cus_name, "cus_name", 150);
 
   const email = getNonEmptyString(input.cus_email, "cus_email", 254);
@@ -442,7 +465,14 @@ function parseOptionalTransactionQueryCurrency(
 export async function querySSLCommerzTransaction(
   tranId: string
 ): Promise<SSLCommerzTransactionQueryResult> {
-  const normalizedTranId = getNonEmptyString(tranId, "tran_id", 120);
+  const normalizedTranId = getNonEmptyString(tranId, "tran_id", 35);
+
+  if (!isValidStoredTransactionId(normalizedTranId)) {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_VALIDATION_ERROR",
+      "Field 'tran_id' cannot exceed 30 characters unless it is a recognized legacy order identifier."
+    );
+  }
   const config = getConfig();
   const baseUrl = config.isSandbox
     ? SANDBOX_BASE_URL

@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from "express";
 import { env } from "../../config/env.js";
 import type { PaymentStatus } from "./payment.model.js";
+import { isValidStoredTransactionId } from "./transaction-id.js";
 import {
   PaymentServiceError,
   getMyPayments as getMyPaymentsService,
@@ -87,6 +88,19 @@ function parseRequiredString(
   return trimmed;
 }
 
+function parseTransactionId(value: unknown): string {
+  const tranId = parseRequiredString(value, "tran_id", 35);
+
+  if (!isValidStoredTransactionId(tranId)) {
+    throw new PaymentServiceError(
+      "PAYMENT_INVALID_INPUT",
+      "Field 'tran_id' cannot exceed 30 characters unless it is a recognized legacy order identifier."
+    );
+  }
+
+  return tranId;
+}
+
 function parseSuccessCallbackBody(body: unknown): ProcessPaymentSuccessInput {
   if (!isRecord(body)) {
     throw new PaymentServiceError(
@@ -99,7 +113,7 @@ function parseSuccessCallbackBody(body: unknown): ProcessPaymentSuccessInput {
   // currency, status, and any redirect URL from the callback are ignored.
   return {
     valId: parseRequiredString(body.val_id, "val_id", 120),
-    tranId: parseRequiredString(body.tran_id, "tran_id", 120),
+    tranId: parseTransactionId(body.tran_id),
   };
 }
 
@@ -114,7 +128,7 @@ function parseTranIdCallbackBody(body: unknown): ProcessPaymentFailInput {
   // Only tran_id is read from the fail/cancel callback body. Amount, currency,
   // status, card details, and any redirect URL from the callback are ignored.
   return {
-    tranId: parseRequiredString(body.tran_id, "tran_id", 120),
+    tranId: parseTransactionId(body.tran_id),
   };
 }
 

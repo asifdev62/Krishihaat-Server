@@ -16,6 +16,7 @@ import {
   type SSLCommerzTransactionQueryResult,
   type SSLCommerzValidationResult,
 } from "./sslcommerz.js";
+import { isValidStoredTransactionId } from "./transaction-id.js";
 
 export type PaymentServiceErrorCode =
   | "PAYMENT_INVALID_INPUT"
@@ -186,6 +187,19 @@ function getRequiredCallbackValue(
   return trimmed;
 }
 
+function getRequiredTransactionId(value: unknown): string {
+  const tranId = getRequiredCallbackValue(value, "tran_id", 35);
+
+  if (!isValidStoredTransactionId(tranId)) {
+    throw new PaymentServiceError(
+      "PAYMENT_INVALID_INPUT",
+      "Field 'tran_id' cannot exceed 30 characters unless it is a recognized legacy order identifier."
+    );
+  }
+
+  return tranId;
+}
+
 function parsePaymentSuccessInput(input: ProcessPaymentSuccessInput): {
   valId: string;
   tranId: string;
@@ -200,7 +214,7 @@ function parsePaymentSuccessInput(input: ProcessPaymentSuccessInput): {
 
   return {
     valId: getRequiredCallbackValue(rawInput.valId, "val_id", 120),
-    tranId: getRequiredCallbackValue(rawInput.tranId, "tran_id", 120),
+    tranId: getRequiredTransactionId(rawInput.tranId),
   };
 }
 
@@ -216,7 +230,7 @@ function parsePaymentTranIdInput(input: { tranId: string }): {
   }
 
   return {
-    tranId: getRequiredCallbackValue(rawInput.tranId, "tran_id", 120),
+    tranId: getRequiredTransactionId(rawInput.tranId),
   };
 }
 

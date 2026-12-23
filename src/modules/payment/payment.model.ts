@@ -5,6 +5,7 @@ import {
   type Model,
   type Types,
 } from "mongoose";
+import { isValidStoredTransactionId } from "./transaction-id.js";
 
 export const PAYMENT_STATUSES = ["VALID", "FAILED", "CANCELLED"] as const;
 
@@ -50,7 +51,11 @@ export const paymentSchema = new Schema<Payment>(
       required: [true, "Transaction ID is required."],
       trim: true,
       minlength: [1, "Transaction ID cannot be empty."],
-      maxlength: [120, "Transaction ID cannot exceed 120 characters."],
+      validate: {
+        validator: isValidStoredTransactionId,
+        message:
+          "Transaction ID cannot exceed 30 characters, except recognized legacy order identifiers.",
+      },
     },
     valId: {
       type: String,

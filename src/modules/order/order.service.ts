@@ -1,12 +1,15 @@
-import { randomUUID } from "node:crypto";
 import mongoose, { Types, type QueryFilter } from "mongoose";
 import { env } from "../../config/env.js";
 import { BatchModel } from "../batch/batch.model.js";
 import {
+  SSLCOMMERZ_MAX_AMOUNT_BDT,
+  SSLCOMMERZ_MIN_AMOUNT_BDT,
   SSLCommerzError,
   initiateSSLCommerzPayment,
+  isValidSSLCommerzAmount,
   type SSLCommerzInitResult,
 } from "../payment/sslcommerz.js";
+import { generateTransactionId } from "../payment/transaction-id.js";
 import { UserModel } from "../user/user.model.js";
 import {
   ORDER_STATUSES,
@@ -142,12 +145,48 @@ function parseObjectId(
   throw new OrderServiceError(errorCode, message);
 }
 
-function generateTransactionId(): string {
-  return `KH-${randomUUID().replace(/-/g, "").toUpperCase()}`;
-}
-
 function roundCurrency(amount: number): number {
   return Math.round((amount + Number.EPSILON) * 100) / 100;
+}
+
+function invalidOrderAmountError(): OrderServiceError {
+  return new OrderServiceError(
+    "ORDER_VALIDATION_ERROR",
+    `Order total amount must be between ${SSLCOMMERZ_MIN_AMOUNT_BDT.toFixed(2)} and ${SSLCOMMERZ_MAX_AMOUNT_BDT.toFixed(2)} BDT.`
+  );
+}
+
+function calculateOrderTotal(
+  pricePerKg: unknown,
+  quantityKg: unknown,
+  deliveryCharge: unknown
+): number {
+  if (
+    typeof pricePerKg !== "number" ||
+    !Number.isFinite(pricePerKg) ||
+    pricePerKg <= 0 ||
+    typeof quantityKg !== "number" ||
+    !Number.isFinite(quantityKg) ||
+    quantityKg <= 0 ||
+    typeof deliveryCharge !== "number" ||
+    !Number.isFinite(deliveryCharge) ||
+    deliveryCharge < 0
+  ) {
+    throw invalidOrderAmountError();
+  }
+
+  const totalAmount = roundCurrency(
+    pricePerKg * quantityKg + deliveryCharge
+  );
+
+  if (
+    !Number.isFinite(totalAmount) ||
+    !isValidSSLCommerzAmount(totalAmount)
+  ) {
+    throw invalidOrderAmountError();
+  }
+
+  return totalAmount;
 }
 
 function isDuplicateKeyError(error: unknown): boolean {
@@ -349,8 +388,10 @@ export async function createOrder(
 
     // Pending orders do not reserve or deduct batch stock. Atomic stock
     // reduction occurs only on the verified SSLCommerz payment callback.
-    const totalAmount = roundCurrency(
-      batch.pricePerKg * quantityKg + batch.deliveryCharge
+    const totalAmount = calculateOrderTotal(
+      batch.pricePerKg,
+      quantityKg,
+      batch.deliveryCharge
     );
 
     const order = new OrderModel({
