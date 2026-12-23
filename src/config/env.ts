@@ -3,6 +3,7 @@ import dotenv from "dotenv";
 dotenv.config({ quiet: true });
 
 const DEFAULT_NODE_ENV = "development";
+const DEFAULT_DEVELOPMENT_CLIENT_ORIGINS = ["http://localhost:3000"];
 const LOCALHOST_IPV4_PATTERN = /^127(?:\.\d{1,3}){3}$/;
 
 export interface ServerEnvironment {
@@ -112,10 +113,19 @@ function validateClientOrigin(origin: string, nodeEnv: string): void {
 export function createEnv(
   source: NodeJS.ProcessEnv = process.env
 ): ServerEnvironment {
+  const nodeEnv = parseNodeEnv(source.NODE_ENV);
+  const configuredClientOrigins = parseOrigins(source.CLIENT_URL);
+  const clientOrigins =
+    configuredClientOrigins.length > 0
+      ? configuredClientOrigins
+      : isProductionEnvironment(nodeEnv)
+        ? []
+        : [...DEFAULT_DEVELOPMENT_CLIENT_ORIGINS];
+
   return {
-    nodeEnv: parseNodeEnv(source.NODE_ENV),
+    nodeEnv,
     port: parsePort(source.PORT),
-    clientOrigins: parseOrigins(source.CLIENT_URL),
+    clientOrigins,
     betterAuthUrl: source.BETTER_AUTH_URL?.trim() ?? "",
     sslcommerzSuccessUrl: source.SSLCOMMERZ_SUCCESS_URL?.trim() ?? "",
     sslcommerzFailUrl: source.SSLCOMMERZ_FAIL_URL?.trim() ?? "",

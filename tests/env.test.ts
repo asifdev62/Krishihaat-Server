@@ -108,3 +108,16 @@ test("validateEnvironment supports multiple comma-separated frontend origins", (
     "https://admin.example.com",
   ]);
 });
+
+test("createEnv keeps the local development frontend default when CLIENT_URL is absent", () => {
+  const developmentEnv: NodeJS.ProcessEnv = {
+    ...validProductionEnv,
+    NODE_ENV: "development",
+    CLIENT_URL: "",
+  };
+
+  assert.doesNotThrow(() => validateEnvironment(developmentEnv));
+  assert.deepEqual(createEnv(developmentEnv).clientOrigins, [
+    "http://localhost:3000",
+  ]);
+});
