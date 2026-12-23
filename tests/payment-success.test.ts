@@ -8,6 +8,8 @@ import { handlePaymentSuccess } from "../src/modules/payment/payment.controller.
 import { PaymentModel } from "../src/modules/payment/payment.model.js";
 import {
   PaymentServiceError,
+  processPaymentCancel,
+  processPaymentFail,
   processPaymentSuccess,
 } from "../src/modules/payment/payment.service.js";
 import {
@@ -1015,6 +1017,148 @@ test("duplicate callbacks after refund_pending do not create duplicate payments"
   );
   assert.equal(committedState.batches.get(String(batch._id))?.availableKg, 2);
   assert.equal(committedState.payments.length, 1);
+});
+
+test("success callback after an earlier fail callback completes the order and stays idempotent", async () => {
+  const { order, batch } = addOrderWithBatch();
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/validator/api/merchantTransIDvalidationAPI.php") {
+      return jsonResponse({
+        APIConnect: "DONE",
+        no_of_trans_found: 1,
+        element: [{ tran_id: order.tranId, status: "FAILED" }],
+      });
+    }
+
+    return jsonResponse(createValidGatewayPayload(order));
+  }) as typeof fetch;
+
+  const failed = await processPaymentFail({ tranId: order.tranId });
+  assert.equal(failed.alreadyProcessed, false);
+  assert.equal(committedState.orders.get(String(order._id))?.status, "failed");
+  assert.equal(committedState.orders.get(String(order._id))?.paymentStatus, "unpaid");
+  assert.equal(committedState.payments.length, 1);
+  assert.equal(committedState.payments[0].status, "FAILED");
+
+  const recovered = await processPaymentSuccess({
+    valId: "VAL-TEST-123",
+    tranId: order.tranId,
+  });
+
+  assert.equal(recovered.alreadyProcessed, false);
+  assert.equal(recovered.stockReduced, true);
+  assert.equal(recovered.refundPending, false);
+  assert.equal(committedState.orders.get(String(order._id))?.status, "confirmed");
+  assert.equal(committedState.orders.get(String(order._id))?.paymentStatus, "paid");
+  assert.equal(committedState.batches.get(String(batch._id))?.availableKg, 90);
+  assert.equal(committedState.payments.length, 2);
+  assert.deepEqual(
+    committedState.payments.map((payment) => payment.status).sort(),
+    ["FAILED", "VALID"]
+  );
+  assert.equal(
+    committedState.payments.find((payment) => payment.status === "VALID")?.valId,
+    "VAL-TEST-123"
+  );
+
+  const duplicate = await processPaymentSuccess({
+    valId: "VAL-TEST-123",
+    tranId: order.tranId,
+  });
+
+  assert.equal(duplicate.alreadyProcessed, true);
+  assert.equal(duplicate.stockReduced, false);
+  assert.equal(committedState.orders.get(String(order._id))?.status, "confirmed");
+  assert.equal(committedState.orders.get(String(order._id))?.paymentStatus, "paid");
+  assert.equal(committedState.batches.get(String(batch._id))?.availableKg, 90);
+  assert.equal(committedState.payments.length, 2);
+});
+
+test("success callback after an earlier cancel callback completes the order", async () => {
+  const { order, batch } = addOrderWithBatch();
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/validator/api/merchantTransIDvalidationAPI.php") {
+      return jsonResponse({
+        APIConnect: "DONE",
+        no_of_trans_found: 1,
+        element: [{ tran_id: order.tranId, status: "FAILED" }],
+      });
+    }
+
+    return jsonResponse(createValidGatewayPayload(order));
+  }) as typeof fetch;
+
+  const cancelled = await processPaymentCancel({ tranId: order.tranId });
+  assert.equal(cancelled.alreadyProcessed, false);
+  assert.equal(committedState.orders.get(String(order._id))?.status, "failed");
+  assert.equal(committedState.payments.length, 1);
+  assert.equal(committedState.payments[0].status, "CANCELLED");
+
+  const recovered = await processPaymentSuccess({
+    valId: "VAL-TEST-123",
+    tranId: order.tranId,
+  });
+
+  assert.equal(recovered.alreadyProcessed, false);
+  assert.equal(recovered.stockReduced, true);
+  assert.equal(recovered.refundPending, false);
+  assert.equal(committedState.orders.get(String(order._id))?.status, "confirmed");
+  assert.equal(committedState.orders.get(String(order._id))?.paymentStatus, "paid");
+  assert.equal(committedState.batches.get(String(batch._id))?.availableKg, 90);
+  assert.equal(committedState.payments.length, 2);
+  assert.deepEqual(
+    committedState.payments.map((payment) => payment.status).sort(),
+    ["CANCELLED", "VALID"]
+  );
+});
+
+test("fail and cancel callbacks after a successful payment cannot downgrade it", async () => {
+  const { order, batch } = addOrderWithBatch();
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/validator/api/merchantTransIDvalidationAPI.php") {
+      return jsonResponse({
+        APIConnect: "DONE",
+        no_of_trans_found: 1,
+        element: [
+          {
+            tran_id: url.searchParams.get("tran_id"),
+            status: "FAILED",
+          },
+        ],
+      });
+    }
+
+    return jsonResponse(createValidGatewayPayload(order));
+  }) as typeof fetch;
+
+  const success = await processPaymentSuccess({
+    valId: "VAL-TEST-123",
+    tranId: order.tranId,
+  });
+  assert.equal(success.alreadyProcessed, false);
+  assert.equal(committedState.orders.get(String(order._id))?.status, "confirmed");
+  assert.equal(committedState.orders.get(String(order._id))?.paymentStatus, "paid");
+  assert.equal(committedState.batches.get(String(batch._id))?.availableKg, 90);
+  assert.equal(committedState.payments.length, 1);
+  assert.equal(committedState.payments[0].status, "VALID");
+
+  const lateFail = await processPaymentFail({ tranId: order.tranId });
+  const lateCancel = await processPaymentCancel({ tranId: order.tranId });
+
+  assert.equal(lateFail.alreadyProcessed, true);
+  assert.equal(lateCancel.alreadyProcessed, true);
+  assert.equal(committedState.orders.get(String(order._id))?.status, "confirmed");
+  assert.equal(committedState.orders.get(String(order._id))?.paymentStatus, "paid");
+  assert.equal(committedState.batches.get(String(batch._id))?.availableKg, 90);
+  assert.equal(committedState.payments.length, 1);
+  assert.equal(committedState.payments[0].status, "VALID");
+  assert.equal(committedState.payments[0].valId, "VAL-TEST-123");
 });
 
 test("an already paid order is not downgraded or charged stock again", async () => {

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { afterEach, beforeEach, test } from "node:test";
+import { after, afterEach, beforeEach, test } from "node:test";
 import mongoose, { Types } from "mongoose";
 import type { NextFunction, Request, Response } from "express";
 import { env } from "../src/config/env.js";
@@ -72,6 +72,13 @@ let transactionState: FakeState | null = null;
 let activeSession: FakeSession | null = null;
 let failPaymentSave = false;
 let batchUpdateCalls = 0;
+let transactionQueryRequests: URL[] = [];
+
+const originalEnv = {
+  SSLCOMMERZ_STORE_ID: process.env.SSLCOMMERZ_STORE_ID,
+  SSLCOMMERZ_STORE_PASSWORD: process.env.SSLCOMMERZ_STORE_PASSWORD,
+  SSLCOMMERZ_IS_SANDBOX: process.env.SSLCOMMERZ_IS_SANDBOX,
+};
 
 const originalFetch = globalThis.fetch;
 const restorers: Array<() => void> = [];
@@ -356,15 +363,44 @@ function createResponse() {
   return { res, next, calls };
 }
 
+function jsonResponse(payload: unknown, ok = true, status = 200): Response {
+  return {
+    ok,
+    status,
+    json: async () => payload,
+  } as Response;
+}
+
+function createTransactionQueryResponse(
+  tranId: string,
+  status: string
+): Response {
+  return jsonResponse({
+    APIConnect: "DONE",
+    no_of_trans_found: 1,
+    element: [{ tran_id: tranId, status }],
+  });
+}
+
 beforeEach(() => {
+  process.env.SSLCOMMERZ_STORE_ID = "test-store-id";
+  process.env.SSLCOMMERZ_STORE_PASSWORD = "test-store-password";
+  process.env.SSLCOMMERZ_IS_SANDBOX = "true";
+
   committedState = createEmptyState();
   transactionState = null;
   activeSession = null;
   failPaymentSave = false;
   batchUpdateCalls = 0;
+  transactionQueryRequests = [];
 
-  globalThis.fetch = (async () => {
-    throw new Error("Fail callback must not call SSLCommerz.");
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = new URL(String(input));
+    transactionQueryRequests.push(url);
+    return createTransactionQueryResponse(
+      url.searchParams.get("tran_id") ?? "",
+      "FAILED"
+    );
   }) as typeof fetch;
 
   installFakeMongoose();
@@ -377,6 +413,16 @@ afterEach(() => {
   }
 
   globalThis.fetch = originalFetch;
+});
+
+after(() => {
+  for (const [key, value] of Object.entries(originalEnv)) {
+    if (value === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = value;
+    }
+  }
 });
 
 test("valid fail callback marks order failed/unpaid, creates FAILED payment, leaves stock unchanged and redirects safely", async () => {
@@ -399,6 +445,21 @@ test("valid fail callback marks order failed/unpaid, creates FAILED payment, lea
   );
 
   assert.equal(calls.nextError, undefined);
+
+  assert.equal(transactionQueryRequests.length, 1);
+  const queryUrl = transactionQueryRequests[0];
+  assert.equal(queryUrl.origin, "https://sandbox.sslcommerz.com");
+  assert.equal(
+    queryUrl.pathname,
+    "/validator/api/merchantTransIDvalidationAPI.php"
+  );
+  assert.equal(queryUrl.searchParams.get("tran_id"), order.tranId);
+  assert.equal(queryUrl.searchParams.get("store_id"), "test-store-id");
+  assert.equal(
+    queryUrl.searchParams.get("store_passwd"),
+    "test-store-password"
+  );
+  assert.equal(queryUrl.searchParams.get("format"), "json");
 
   const expectedUrl = new URL("/payment/fail", env.clientOrigins[0]);
   expectedUrl.searchParams.set("orderId", String(order._id));
@@ -441,6 +502,128 @@ test("valid fail callback marks order failed/unpaid, creates FAILED payment, lea
       cropName: order.cropName,
     }
   );
+});
+
+test("unverified fail callback is rejected safely without changing order state", async () => {
+  const scenarios: Array<{
+    name: string;
+    buildPayload: (tranId: string) => unknown;
+    expectedStatus: number;
+  }> = [
+    {
+      name: "provider status is pending",
+      buildPayload: (tranId) => ({
+        APIConnect: "DONE",
+        no_of_trans_found: 1,
+        element: [{ tran_id: tranId, status: "PENDING" }],
+      }),
+      expectedStatus: 400,
+    },
+    {
+      name: "provider status is valid",
+      buildPayload: (tranId) => ({
+        APIConnect: "DONE",
+        no_of_trans_found: 1,
+        element: [{ tran_id: tranId, status: "VALID" }],
+      }),
+      expectedStatus: 400,
+    },
+    {
+      name: "provider status is validated",
+      buildPayload: (tranId) => ({
+        APIConnect: "DONE",
+        no_of_trans_found: 1,
+        element: [{ tran_id: tranId, status: "VALIDATED" }],
+      }),
+      expectedStatus: 400,
+    },
+    {
+      name: "provider transaction id does not match",
+      buildPayload: () => ({
+        APIConnect: "DONE",
+        no_of_trans_found: 1,
+        element: [{ tran_id: "KH-OTHER-TRAN", status: "FAILED" }],
+      }),
+      expectedStatus: 400,
+    },
+    {
+      name: "provider returns no matching transactions",
+      buildPayload: () => ({
+        APIConnect: "DONE",
+        no_of_trans_found: 0,
+        element: [],
+      }),
+      expectedStatus: 400,
+    },
+    {
+      name: "provider API authentication fails",
+      buildPayload: () => ({
+        APIConnect: "FAILED",
+        no_of_trans_found: 0,
+        element: [],
+      }),
+      expectedStatus: 502,
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const { order, batch } = addOrderWithBatch();
+    globalThis.fetch = (async () =>
+      jsonResponse(scenario.buildPayload(order.tranId))) as typeof fetch;
+
+    const { res, next, calls } = createResponse();
+    await handlePaymentFail(
+      createFailRequest({ tran_id: order.tranId }),
+      res,
+      next
+    );
+
+    assert.equal(calls.redirectLocation, undefined);
+    const error = calls.nextError as
+      | { status?: number; message?: string }
+      | undefined;
+    assert.equal(error?.status, scenario.expectedStatus);
+    assert.equal(error?.message?.includes("test-store-password"), false);
+
+    const storedOrder = committedState.orders.get(String(order._id));
+    assert.equal(storedOrder?.status, "pending");
+    assert.equal(storedOrder?.paymentStatus, "unpaid");
+    assert.equal(
+      committedState.batches.get(String(batch._id))?.availableKg,
+      100
+    );
+    assert.equal(committedState.payments.length, 0);
+    assert.equal(batchUpdateCalls, 0);
+  }
+});
+
+test("fail callback maps transaction query network failures to safe errors", async () => {
+  const { order, batch } = addOrderWithBatch();
+  globalThis.fetch = (async () => {
+    throw new TypeError("secret network failure detail");
+  }) as typeof fetch;
+
+  const { res, next, calls } = createResponse();
+  await handlePaymentFail(
+    createFailRequest({ tran_id: order.tranId }),
+    res,
+    next
+  );
+
+  assert.equal(calls.redirectLocation, undefined);
+  const error = calls.nextError as
+    | { status?: number; message?: string }
+    | undefined;
+  assert.equal(error?.status, 502);
+  assert.equal(error?.message, "Internal server error.");
+  assert.equal(error?.message?.includes("secret network failure detail"), false);
+
+  const storedOrder = committedState.orders.get(String(order._id));
+  assert.equal(storedOrder?.status, "pending");
+  assert.equal(storedOrder?.paymentStatus, "unpaid");
+  assert.equal(committedState.batches.get(String(batch._id))?.availableKg, 100);
+  assert.equal(committedState.payments.length, 0);
+  assert.equal(batchUpdateCalls, 0);
 });
 
 test("fail callback rejects missing or invalid tran_id safely", async () => {

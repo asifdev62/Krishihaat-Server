@@ -11,7 +11,9 @@ import {
 } from "./payment.model.js";
 import {
   SSLCommerzError,
+  querySSLCommerzTransaction,
   validateSSLCommerzPayment,
+  type SSLCommerzTransactionQueryResult,
   type SSLCommerzValidationResult,
 } from "./sslcommerz.js";
 
@@ -599,7 +601,8 @@ export async function processPaymentSuccess(
       }
 
       if (
-        currentOrder.status !== "pending" ||
+        (currentOrder.status !== "pending" &&
+          currentOrder.status !== "failed") ||
         currentOrder.paymentStatus !== "unpaid"
       ) {
         throw new PaymentServiceError(
@@ -666,6 +669,26 @@ async function processTerminalPaymentCallback(
 
   if (!order) {
     throw new PaymentServiceError("PAYMENT_ORDER_NOT_FOUND", "Order not found.");
+  }
+
+  let transactionStatus: SSLCommerzTransactionQueryResult;
+  try {
+    transactionStatus = await querySSLCommerzTransaction(tranId);
+  } catch (error) {
+    throw mapGatewayError(error);
+  }
+
+  // Fail/cancel callbacks are only accepted when SSLCommerz's authenticated
+  // transaction query confirms a non-success terminal status for this tran_id.
+  if (
+    transactionStatus.tranId !== tranId ||
+    (transactionStatus.status !== "FAILED" &&
+      transactionStatus.status !== "CANCELLED")
+  ) {
+    throw new PaymentServiceError(
+      "PAYMENT_VALIDATION_FAILED",
+      "Payment validation failed."
+    );
   }
 
   const orderId = order._id;

@@ -48,6 +48,18 @@ export interface SSLCommerzValidationResult {
   card_type?: string;
 }
 
+export type SSLCommerzTransactionQueryStatus =
+  | "VALID"
+  | "VALIDATED"
+  | "PENDING"
+  | "FAILED"
+  | "CANCELLED";
+
+export interface SSLCommerzTransactionQueryResult {
+  status: SSLCommerzTransactionQueryStatus;
+  tranId: string;
+}
+
 interface SSLCommerzValidationResponse {
   status?: unknown;
   tran_id?: unknown;
@@ -55,6 +67,11 @@ interface SSLCommerzValidationResponse {
   amount?: unknown;
   currency?: unknown;
   card_type?: unknown;
+}
+
+interface SSLCommerzTransactionQueryResponse {
+  APIConnect?: unknown;
+  element?: unknown;
 }
 
 interface SSLCommerzConfig {
@@ -73,6 +90,14 @@ const SANDBOX_BASE_URL = "https://sandbox.sslcommerz.com";
 const PRODUCTION_BASE_URL = "https://securepay.sslcommerz.com";
 const INITIALIZE_PATH = "/gwprocess/v4/api.php";
 const VALIDATION_PATH = "/validator/api/validationserverAPI.php";
+const TRANSACTION_QUERY_PATH = "/validator/api/merchantTransIDvalidationAPI.php";
+const TRANSACTION_QUERY_STATUSES: readonly SSLCommerzTransactionQueryStatus[] = [
+  "VALID",
+  "VALIDATED",
+  "PENDING",
+  "FAILED",
+  "CANCELLED",
+];
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function isSuccessfulValidationStatus(
@@ -324,6 +349,144 @@ function parseGatewayAmount(value: unknown): number {
     "SSLCOMMERZ_VALIDATION_FAILED",
     "SSLCommerz validation response contains an invalid amount."
   );
+}
+
+function normalizeTransactionQueryStatus(
+  value: unknown
+): SSLCommerzTransactionQueryStatus | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+
+  const normalized = value.trim().toUpperCase();
+  return (TRANSACTION_QUERY_STATUSES as readonly string[]).includes(normalized)
+    ? (normalized as SSLCommerzTransactionQueryStatus)
+    : null;
+}
+
+function selectTransactionQueryStatus(
+  statuses: SSLCommerzTransactionQueryStatus[]
+): SSLCommerzTransactionQueryStatus | null {
+  // A success record takes precedence so a fail/cancel callback cannot act on
+  // a transaction that SSLCommerz has already confirmed as successful.
+  for (const status of ["VALID", "VALIDATED"] as const) {
+    if (statuses.includes(status)) {
+      return status;
+    }
+  }
+
+  for (const status of ["FAILED", "CANCELLED", "PENDING"] as const) {
+    if (statuses.includes(status)) {
+      return status;
+    }
+  }
+
+  return null;
+}
+
+export async function querySSLCommerzTransaction(
+  tranId: string
+): Promise<SSLCommerzTransactionQueryResult> {
+  const normalizedTranId = getNonEmptyString(tranId, "tran_id", 120);
+  const config = getConfig();
+  const baseUrl = config.isSandbox
+    ? SANDBOX_BASE_URL
+    : PRODUCTION_BASE_URL;
+  const params = new URLSearchParams({
+    tran_id: normalizedTranId,
+    store_id: config.storeId,
+    store_passwd: config.storePassword,
+    format: "json",
+  });
+  const endpoint = `${baseUrl}${TRANSACTION_QUERY_PATH}?${params.toString()}`;
+
+  let response: Response;
+  try {
+    response = await fetch(endpoint, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+      },
+    });
+  } catch {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_NETWORK_ERROR",
+      "Unable to reach the SSLCommerz transaction query service."
+    );
+  }
+
+  if (!response.ok) {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_RESPONSE_ERROR",
+      "SSLCommerz transaction query service returned an unsuccessful HTTP response."
+    );
+  }
+
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_RESPONSE_ERROR",
+      "SSLCommerz transaction query service returned an invalid JSON response."
+    );
+  }
+
+  if (!isRecord(payload)) {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_RESPONSE_ERROR",
+      "SSLCommerz transaction query service returned an invalid response."
+    );
+  }
+
+  const queryResponse = payload as SSLCommerzTransactionQueryResponse;
+  if (
+    typeof queryResponse.APIConnect !== "string" ||
+    queryResponse.APIConnect.trim() !== "DONE"
+  ) {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_RESPONSE_ERROR",
+      "SSLCommerz transaction status could not be verified."
+    );
+  }
+
+  if (!Array.isArray(queryResponse.element)) {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_VALIDATION_FAILED",
+      "SSLCommerz transaction was not found."
+    );
+  }
+
+  const statuses: SSLCommerzTransactionQueryStatus[] = [];
+  for (const element of queryResponse.element) {
+    if (!isRecord(element)) {
+      continue;
+    }
+
+    const elementTranId =
+      typeof element.tran_id === "string" ? element.tran_id.trim() : "";
+    if (elementTranId !== normalizedTranId) {
+      continue;
+    }
+
+    const status = normalizeTransactionQueryStatus(element.status);
+    if (status) {
+      statuses.push(status);
+    }
+  }
+
+  const status = selectTransactionQueryStatus(statuses);
+  if (!status) {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_VALIDATION_FAILED",
+      "SSLCommerz transaction status could not be verified."
+    );
+  }
+
+  return {
+    status,
+    tranId: normalizedTranId,
+  };
 }
 
 export async function validateSSLCommerzPayment(
