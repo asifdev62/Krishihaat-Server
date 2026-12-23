@@ -2,6 +2,19 @@ import dotenv from "dotenv";
 
 dotenv.config({ quiet: true });
 
+const DEFAULT_NODE_ENV = "development";
+const LOCALHOST_IPV4_PATTERN = /^127(?:\.\d{1,3}){3}$/;
+
+export interface ServerEnvironment {
+  readonly nodeEnv: string;
+  readonly port: number;
+  readonly clientOrigins: string[];
+  readonly betterAuthUrl: string;
+  readonly sslcommerzSuccessUrl: string;
+  readonly sslcommerzFailUrl: string;
+  readonly sslcommerzCancelUrl: string;
+}
+
 function parseOrigins(value: string | undefined): string[] {
   return (value ?? "")
     .split(",")
@@ -16,64 +29,135 @@ function parsePort(value: string | undefined): number {
     : 5000;
 }
 
-const configuredOrigins = parseOrigins(process.env.CLIENT_URL);
-const betterAuthUrl = process.env.BETTER_AUTH_URL?.trim() ?? "";
-const sslcommerzSuccessUrl =
-  process.env.SSLCOMMERZ_SUCCESS_URL?.trim() ?? "";
-const sslcommerzFailUrl = process.env.SSLCOMMERZ_FAIL_URL?.trim() ?? "";
-const sslcommerzCancelUrl =
-  process.env.SSLCOMMERZ_CANCEL_URL?.trim() ?? "";
+function parseNodeEnv(value: string | undefined): string {
+  return value?.trim() || DEFAULT_NODE_ENV;
+}
 
-function isValidHttpUrl(value: string): boolean {
+function isProductionEnvironment(nodeEnv: string): boolean {
+  return nodeEnv.trim().toLowerCase() === "production";
+}
+
+function parseHttpUrl(value: string): URL | null {
   try {
     const url = new URL(value);
-    return url.protocol === "http:" || url.protocol === "https:";
+    return url.protocol === "http:" || url.protocol === "https:" ? url : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
-export const env = {
-  nodeEnv: process.env.NODE_ENV?.trim() || "development",
-  port: parsePort(process.env.PORT),
-  clientOrigins:
-    configuredOrigins.length > 0
-      ? configuredOrigins
-      : ["http://localhost:3000"],
-  betterAuthUrl,
-  sslcommerzSuccessUrl,
-  sslcommerzFailUrl,
-  sslcommerzCancelUrl,
-} as const;
+function isLocalhostHostname(hostname: string): boolean {
+  const normalized = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "")
+    .replace(/\.+$/, "");
 
-export function validateEnvironment(): void {
-  const mongodbUrl = process.env.MONGODB_URL;
+  return (
+    normalized === "localhost" ||
+    normalized.endsWith(".localhost") ||
+    normalized === "::1" ||
+    normalized === "0:0:0:0:0:0:0:1" ||
+    normalized === "::ffff:7f00:1" ||
+    normalized === "0.0.0.0" ||
+    normalized === "::" ||
+    normalized.startsWith("::ffff:127.") ||
+    LOCALHOST_IPV4_PATTERN.test(normalized)
+  );
+}
+
+function validateConfiguredUrl(
+  name: string,
+  value: string,
+  nodeEnv: string
+): URL {
+  if (!value) {
+    throw new Error(`${name} is required in the environment.`);
+  }
+
+  const url = parseHttpUrl(value);
+  if (!url) {
+    throw new Error(`${name} must be a valid HTTP or HTTPS URL.`);
+  }
+
+  if (isProductionEnvironment(nodeEnv)) {
+    if (isLocalhostHostname(url.hostname)) {
+      throw new Error(`${name} must not use localhost in production.`);
+    }
+
+    if (url.protocol !== "https:") {
+      throw new Error(`${name} must use HTTPS in production.`);
+    }
+  }
+
+  return url;
+}
+
+function validateClientOrigin(origin: string, nodeEnv: string): void {
+  const url = validateConfiguredUrl("CLIENT_URL", origin, nodeEnv);
+
+  if (
+    url.pathname !== "/" ||
+    url.search.length > 0 ||
+    url.hash.length > 0 ||
+    url.username.length > 0 ||
+    url.password.length > 0
+  ) {
+    throw new Error(
+      "CLIENT_URL entries must be origins without paths, queries, fragments, or credentials."
+    );
+  }
+}
+
+export function createEnv(
+  source: NodeJS.ProcessEnv = process.env
+): ServerEnvironment {
+  return {
+    nodeEnv: parseNodeEnv(source.NODE_ENV),
+    port: parsePort(source.PORT),
+    clientOrigins: parseOrigins(source.CLIENT_URL),
+    betterAuthUrl: source.BETTER_AUTH_URL?.trim() ?? "",
+    sslcommerzSuccessUrl: source.SSLCOMMERZ_SUCCESS_URL?.trim() ?? "",
+    sslcommerzFailUrl: source.SSLCOMMERZ_FAIL_URL?.trim() ?? "",
+    sslcommerzCancelUrl: source.SSLCOMMERZ_CANCEL_URL?.trim() ?? "",
+  };
+}
+
+export const env = createEnv(process.env);
+
+export function validateEnvironment(
+  source: NodeJS.ProcessEnv = process.env
+): void {
+  const config = createEnv(source);
+  const mongodbUrl = source.MONGODB_URL;
 
   if (!mongodbUrl || mongodbUrl.trim().length === 0) {
     throw new Error("MONGODB_URL is required in the environment.");
   }
 
-  if (!env.betterAuthUrl) {
+  if (!config.betterAuthUrl) {
     throw new Error("BETTER_AUTH_URL is required in the environment.");
   }
 
-  if (!isValidHttpUrl(env.betterAuthUrl)) {
+  if (!parseHttpUrl(config.betterAuthUrl)) {
     throw new Error("BETTER_AUTH_URL must be a valid HTTP or HTTPS URL.");
   }
 
+  if (config.clientOrigins.length === 0) {
+    throw new Error("CLIENT_URL is required in the environment.");
+  }
+
+  for (const origin of config.clientOrigins) {
+    validateClientOrigin(origin, config.nodeEnv);
+  }
+
   const sslcommerzCallbackUrls = [
-    ["SSLCOMMERZ_SUCCESS_URL", env.sslcommerzSuccessUrl],
-    ["SSLCOMMERZ_FAIL_URL", env.sslcommerzFailUrl],
-    ["SSLCOMMERZ_CANCEL_URL", env.sslcommerzCancelUrl],
+    ["SSLCOMMERZ_SUCCESS_URL", config.sslcommerzSuccessUrl],
+    ["SSLCOMMERZ_FAIL_URL", config.sslcommerzFailUrl],
+    ["SSLCOMMERZ_CANCEL_URL", config.sslcommerzCancelUrl],
   ] as const;
 
   for (const [name, url] of sslcommerzCallbackUrls) {
-    if (!url) {
-      throw new Error(`${name} is required in the environment.`);
-    }
-
-    if (!isValidHttpUrl(url)) {
-      throw new Error(`${name} must be a valid HTTP or HTTPS URL.`);
-    }
+    validateConfiguredUrl(name, url, config.nodeEnv);
   }
 }
