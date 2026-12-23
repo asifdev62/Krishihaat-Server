@@ -378,7 +378,7 @@ function createTransactionQueryResponse(
   return jsonResponse({
     APIConnect: "DONE",
     no_of_trans_found: 1,
-    element: [{ tran_id: tranId, status }],
+    element: [{ tran_id: tranId, status, amount: "1050.00", currency: "BDT" }],
   });
 }
 
@@ -765,4 +765,128 @@ test("cancel callback transaction rolls back the order update when payment creat
   assert.equal(committedState.batches.get(String(batch._id))?.availableKg, 100);
   assert.equal(committedState.payments.length, 0);
   assert.equal(batchUpdateCalls, 0);
+});
+
+test("cancel callback rejects malformed transaction query responses without changing state", async () => {
+  const scenarios: Array<{
+    name: string;
+    response: () => Promise<Response>;
+    expectedStatus: number;
+  }> = [
+    {
+      name: "HTTP error response",
+      response: async () => jsonResponse({ error: "down" }, false, 503),
+      expectedStatus: 502,
+    },
+    {
+      name: "invalid JSON response",
+      response: async () =>
+        ({
+          ok: true,
+          status: 200,
+          json: async () => {
+            throw new SyntaxError("bad json secret");
+          },
+        }) as unknown as Response,
+      expectedStatus: 502,
+    },
+    {
+      name: "unsupported transaction status",
+      response: async () =>
+        jsonResponse({
+          APIConnect: "DONE",
+          no_of_trans_found: 1,
+          element: [{ tran_id: "KH-CANCEL-TRAN-1", status: "UNATTEMPTED" }],
+        }),
+      expectedStatus: 400,
+    },
+    {
+      name: "transaction query amount does not match the order",
+      response: async () =>
+        jsonResponse({
+          APIConnect: "DONE",
+          no_of_trans_found: 1,
+          element: [
+            {
+              tran_id: "KH-CANCEL-TRAN-1",
+              status: "CANCELLED",
+              amount: "1.00",
+              currency: "BDT",
+            },
+          ],
+        }),
+      expectedStatus: 400,
+    },
+    {
+      name: "transaction query currency does not match BDT",
+      response: async () =>
+        jsonResponse({
+          APIConnect: "DONE",
+          no_of_trans_found: 1,
+          element: [
+            {
+              tran_id: "KH-CANCEL-TRAN-1",
+              status: "CANCELLED",
+              amount: "1050.00",
+              currency: "USD",
+            },
+          ],
+        }),
+      expectedStatus: 400,
+    },
+    {
+      name: "transaction query contains an invalid amount",
+      response: async () =>
+        jsonResponse({
+          APIConnect: "DONE",
+          no_of_trans_found: 1,
+          element: [
+            {
+              tran_id: "KH-CANCEL-TRAN-1",
+              status: "CANCELLED",
+              amount: "not-a-number",
+              currency: "BDT",
+            },
+          ],
+        }),
+      expectedStatus: 400,
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    committedState = createEmptyState();
+    const { order, batch } = addOrderWithBatch();
+    globalThis.fetch = (async () => scenario.response()) as typeof fetch;
+
+    const { res, next, calls } = createResponse();
+    await handlePaymentCancel(
+      createCancelRequest({ tran_id: order.tranId }),
+      res,
+      next
+    );
+
+    assert.equal(calls.redirectLocation, undefined, scenario.name);
+    assert.equal(
+      (calls.nextError as { status?: number } | undefined)?.status,
+      scenario.expectedStatus,
+      scenario.name
+    );
+    assert.equal(
+      committedState.orders.get(String(order._id))?.status,
+      "pending",
+      scenario.name
+    );
+    assert.equal(
+      committedState.orders.get(String(order._id))?.paymentStatus,
+      "unpaid",
+      scenario.name
+    );
+    assert.equal(
+      committedState.batches.get(String(batch._id))?.availableKg,
+      100,
+      scenario.name
+    );
+    assert.equal(committedState.payments.length, 0, scenario.name);
+    assert.equal(batchUpdateCalls, 0, scenario.name);
+  }
 });

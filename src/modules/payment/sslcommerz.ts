@@ -58,6 +58,8 @@ export type SSLCommerzTransactionQueryStatus =
 export interface SSLCommerzTransactionQueryResult {
   status: SSLCommerzTransactionQueryStatus;
   tranId: string;
+  amount?: number;
+  currency?: string;
 }
 
 interface SSLCommerzValidationResponse {
@@ -364,24 +366,77 @@ function normalizeTransactionQueryStatus(
     : null;
 }
 
-function selectTransactionQueryStatus(
-  statuses: SSLCommerzTransactionQueryStatus[]
-): SSLCommerzTransactionQueryStatus | null {
+interface TransactionQueryCandidate {
+  status: SSLCommerzTransactionQueryStatus;
+  element: Record<string, unknown>;
+}
+
+function selectTransactionQueryCandidate(
+  candidates: TransactionQueryCandidate[]
+): TransactionQueryCandidate | null {
   // A success record takes precedence so a fail/cancel callback cannot act on
   // a transaction that SSLCommerz has already confirmed as successful.
   for (const status of ["VALID", "VALIDATED"] as const) {
-    if (statuses.includes(status)) {
-      return status;
+    const match = candidates.find((candidate) => candidate.status === status);
+    if (match) {
+      return match;
     }
   }
 
   for (const status of ["FAILED", "CANCELLED", "PENDING"] as const) {
-    if (statuses.includes(status)) {
-      return status;
+    const match = candidates.find((candidate) => candidate.status === status);
+    if (match) {
+      return match;
     }
   }
 
   return null;
+}
+
+function parseOptionalTransactionQueryAmount(
+  value: unknown
+): number | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+
+  if (typeof value === "string" && value.trim().length === 0) {
+    return undefined;
+  }
+
+  const parsed =
+    typeof value === "number"
+      ? value
+      : typeof value === "string"
+        ? Number(value.trim())
+        : Number.NaN;
+
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_VALIDATION_FAILED",
+      "SSLCommerz transaction query response contains an invalid amount."
+    );
+  }
+
+  return parsed;
+}
+
+function parseOptionalTransactionQueryCurrency(
+  value: unknown
+): string | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+
+  if (typeof value !== "string") {
+    throw new SSLCommerzError(
+      "SSLCOMMERZ_VALIDATION_FAILED",
+      "SSLCommerz transaction query response contains an invalid currency."
+    );
+  }
+
+  const normalized = value.trim().toUpperCase();
+  return normalized.length > 0 ? normalized : undefined;
 }
 
 export async function querySSLCommerzTransaction(
@@ -457,7 +512,7 @@ export async function querySSLCommerzTransaction(
     );
   }
 
-  const statuses: SSLCommerzTransactionQueryStatus[] = [];
+  const candidates: TransactionQueryCandidate[] = [];
   for (const element of queryResponse.element) {
     if (!isRecord(element)) {
       continue;
@@ -471,22 +526,36 @@ export async function querySSLCommerzTransaction(
 
     const status = normalizeTransactionQueryStatus(element.status);
     if (status) {
-      statuses.push(status);
+      candidates.push({ status, element });
     }
   }
 
-  const status = selectTransactionQueryStatus(statuses);
-  if (!status) {
+  const selected = selectTransactionQueryCandidate(candidates);
+  if (!selected) {
     throw new SSLCommerzError(
       "SSLCOMMERZ_VALIDATION_FAILED",
       "SSLCommerz transaction status could not be verified."
     );
   }
 
-  return {
-    status,
+  const result: SSLCommerzTransactionQueryResult = {
+    status: selected.status,
     tranId: normalizedTranId,
   };
+
+  const amount = parseOptionalTransactionQueryAmount(selected.element.amount);
+  if (amount !== undefined) {
+    result.amount = amount;
+  }
+
+  const currency = parseOptionalTransactionQueryCurrency(
+    selected.element.currency
+  );
+  if (currency !== undefined) {
+    result.currency = currency;
+  }
+
+  return result;
 }
 
 export async function validateSSLCommerzPayment(

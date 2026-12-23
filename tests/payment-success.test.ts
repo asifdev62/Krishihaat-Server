@@ -1116,6 +1116,56 @@ test("success callback after an earlier cancel callback completes the order", as
   );
 });
 
+test("VALIDATED success callback after earlier fail or cancel callback completes the order", async () => {
+  for (const terminal of ["failed", "cancelled"] as const) {
+    committedState = createEmptyState();
+    transactionState = null;
+    activeSession = null;
+    batchUpdateCalls = [];
+
+    const { order, batch } = addOrderWithBatch();
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/validator/api/merchantTransIDvalidationAPI.php") {
+        return jsonResponse({
+          APIConnect: "DONE",
+          no_of_trans_found: 1,
+          element: [{ tran_id: order.tranId, status: "FAILED" }],
+        });
+      }
+
+      return jsonResponse(
+        createValidGatewayPayload(order, { status: "VALIDATED" })
+      );
+    }) as typeof fetch;
+
+    const terminalResult =
+      terminal === "failed"
+        ? await processPaymentFail({ tranId: order.tranId })
+        : await processPaymentCancel({ tranId: order.tranId });
+    assert.equal(terminalResult.alreadyProcessed, false);
+
+    const recovered = await processPaymentSuccess({
+      valId: "VAL-TEST-123",
+      tranId: order.tranId,
+    });
+
+    assert.equal(recovered.alreadyProcessed, false);
+    assert.equal(recovered.stockReduced, true);
+    assert.equal(recovered.refundPending, false);
+    assert.equal(committedState.orders.get(String(order._id))?.status, "confirmed");
+    assert.equal(committedState.orders.get(String(order._id))?.paymentStatus, "paid");
+    assert.equal(committedState.batches.get(String(batch._id))?.availableKg, 90);
+    assert.equal(committedState.payments.length, 2);
+    assert.equal(
+      committedState.payments.find((payment) => payment.status === "VALID")
+        ?.valId,
+      "VAL-TEST-123"
+    );
+  }
+});
+
 test("fail and cancel callbacks after a successful payment cannot downgrade it", async () => {
   const { order, batch } = addOrderWithBatch();
 

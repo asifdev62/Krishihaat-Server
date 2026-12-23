@@ -680,11 +680,17 @@ async function processTerminalPaymentCallback(
 
   // Fail/cancel callbacks are only accepted when SSLCommerz's authenticated
   // transaction query confirms a non-success terminal status for this tran_id.
-  if (
-    transactionStatus.tranId !== tranId ||
-    (transactionStatus.status !== "FAILED" &&
-      transactionStatus.status !== "CANCELLED")
-  ) {
+  // Any transaction details returned by the query must also match the order.
+  const queryDetailsMatchOrder =
+    transactionStatus.tranId === tranId &&
+    (transactionStatus.status === "FAILED" ||
+      transactionStatus.status === "CANCELLED") &&
+    (transactionStatus.currency === undefined ||
+      transactionStatus.currency === "BDT") &&
+    (transactionStatus.amount === undefined ||
+      amountsMatch(transactionStatus.amount, order.totalAmount));
+
+  if (!queryDetailsMatchOrder) {
     throw new PaymentServiceError(
       "PAYMENT_VALIDATION_FAILED",
       "Payment validation failed."
