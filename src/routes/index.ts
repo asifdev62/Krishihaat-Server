@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { aiRouter } from "../modules/ai/ai.route.js";
 import { adminRouter } from "../modules/admin/admin.route.js";
 import { batchRouter } from "../modules/batch/batch.route.js";
 import { cropRouter } from "../modules/crop/crop.route.js";
@@ -12,6 +13,7 @@ import { adminUserRouter } from "../modules/user/user.route.js";
 
 export const apiRouter = Router();
 
+apiRouter.use("/ai", aiRouter);
 apiRouter.use("/crops", cropRouter);
 apiRouter.use("/batches", batchRouter);
 apiRouter.use("/operator", operatorRouter);
