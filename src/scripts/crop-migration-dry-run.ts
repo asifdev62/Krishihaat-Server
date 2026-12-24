@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { access, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import mongoose from "mongoose";
@@ -54,7 +54,10 @@ export interface ProposedSeasonChange {
   after: {
     season: string;
   };
-  reason: "CONVERT_SINGLE_LEGACY_SEASON" | "JOIN_LEGACY_SEASONS";
+  reason:
+    | "NORMALIZE_SEASON_WHITESPACE"
+    | "CONVERT_SINGLE_LEGACY_SEASON"
+    | "JOIN_LEGACY_SEASONS";
 }
 
 export interface InvalidSeasonRecord {
@@ -96,7 +99,7 @@ export interface InvalidBatchCropReference {
   cropId: unknown;
   batchStatus: string | null;
   category: unknown;
-  reason: "MISSING_OR_INVALID_CROP_REFERENCE";
+  reason: "MISSING_CROP_REFERENCE" | "MALFORMED_CROP_REFERENCE";
 }
 
 export interface BatchAwaitingCropCategoryResolution {
@@ -194,6 +197,7 @@ const AUTO_CATEGORY_MAPPINGS: Readonly<Record<string, string>> = {
 
 const VALID_CATEGORY_SET = new Set<string>(CROP_CATEGORIES);
 const MAX_SEASON_LENGTH = 100;
+const OBJECT_ID_HEX_PATTERN = /^[0-9a-fA-F]{24}$/;
 
 const HELP_TEXT = [
   "Usage: npx tsx src/scripts/crop-migration-dry-run.ts [--output <report.json>]",
@@ -248,13 +252,36 @@ function getBatchId(record: DocumentRecord): string | null {
   return getDocumentId(record._id);
 }
 
-function getBatchCropReference(value: unknown): string | null {
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    return trimmed.length > 0 ? trimmed : null;
+type BatchCropReferenceResolution =
+  | { state: "VALID"; value: string }
+  | { state: "MISSING" }
+  | { state: "MALFORMED" };
+
+function resolveBatchCropReference(
+  value: unknown
+): BatchCropReferenceResolution {
+  if (value === undefined || value === null) {
+    return { state: "MISSING" };
   }
 
-  return getDocumentId(value);
+  if (typeof value === "string") {
+    if (value.length === 0 || value.trim().length === 0) {
+      return { state: "MISSING" };
+    }
+
+    return OBJECT_ID_HEX_PATTERN.test(value)
+      ? { state: "VALID", value: value.toLowerCase() }
+      : { state: "MALFORMED" };
+  }
+
+  if (typeof value === "object") {
+    const rawId = getDocumentId(value);
+    if (rawId && OBJECT_ID_HEX_PATTERN.test(rawId)) {
+      return { state: "VALID", value: rawId.toLowerCase() };
+    }
+  }
+
+  return { state: "MALFORMED" };
 }
 
 function toSafeReportValue(value: unknown): unknown {
@@ -336,7 +363,10 @@ type SeasonResolution =
       beforeSeason: unknown;
       beforeSeasons: unknown;
       after: string;
-      reason: "CONVERT_SINGLE_LEGACY_SEASON" | "JOIN_LEGACY_SEASONS";
+      reason:
+        | "NORMALIZE_SEASON_WHITESPACE"
+        | "CONVERT_SINGLE_LEGACY_SEASON"
+        | "JOIN_LEGACY_SEASONS";
     }
   | {
       state: "INVALID";
@@ -429,11 +459,21 @@ export function resolveCropSeason(crop: DocumentRecord): SeasonResolution {
   }
 
   if (current.isPresent) {
-    if (legacy.state === "VALID") {
-      const currentValue = current.season as string;
-      if (currentValue.trim() !== legacy.value) {
-        return { state: "INVALID", reason: "CONFLICTING_SEASON_VALUES" };
-      }
+    const currentValue = current.season as string;
+
+    if (legacy.state === "VALID" && currentValue.trim() !== legacy.value) {
+      return { state: "INVALID", reason: "CONFLICTING_SEASON_VALUES" };
+    }
+
+    const normalizedSeason = currentValue.trim();
+    if (normalizedSeason !== currentValue) {
+      return {
+        state: "CHANGE",
+        beforeSeason: crop.season ?? null,
+        beforeSeasons: toSafeReportValue(crop.seasons ?? null),
+        after: normalizedSeason,
+        reason: "NORMALIZE_SEASON_WHITESPACE",
+      };
     }
 
     return { state: "UNCHANGED" };
@@ -614,7 +654,7 @@ export function createCropMigrationDryRunReport(
     const categoryResolution = resolveCropCategory(crop.category);
 
     if (cropId) {
-      categoryById.set(cropId, categoryResolution);
+      categoryById.set(cropId.toLowerCase(), categoryResolution);
     }
 
     if (categoryResolution.state === "MAPPED") {
@@ -673,7 +713,7 @@ export function createCropMigrationDryRunReport(
   for (const crop of snapshot.crops) {
     const cropId = getCropId(crop);
     if (cropId) {
-      cropById.set(cropId, crop);
+      cropById.set(cropId.toLowerCase(), crop);
     }
   }
 
@@ -681,19 +721,23 @@ export function createCropMigrationDryRunReport(
     const batchId = getBatchId(batch);
     const batchStatus = getStringField(batch, "status");
     const rawCropId = batch.cropId;
-    const cropReference = getBatchCropReference(rawCropId);
+    const referenceResolution = resolveBatchCropReference(rawCropId);
 
-    if (!cropReference) {
+    if (referenceResolution.state !== "VALID") {
       invalidBatchCropReferences.push({
         batchId,
         cropId: toSafeReportValue(rawCropId),
         batchStatus,
         category: toSafeReportValue(batch.category ?? null),
-        reason: "MISSING_OR_INVALID_CROP_REFERENCE",
+        reason:
+          referenceResolution.state === "MISSING"
+            ? "MISSING_CROP_REFERENCE"
+            : "MALFORMED_CROP_REFERENCE",
       });
       continue;
     }
 
+    const cropReference = referenceResolution.value;
     const crop = cropById.get(cropReference);
     if (!crop) {
       danglingBatchReferences.push({
@@ -776,7 +820,13 @@ export function createCropMigrationDryRunReport(
 
   if (invalidBatchCropReferences.length > 0) {
     reasons.push(
-      `${invalidBatchCropReferences.length} batch(es) have a missing or invalid crop reference.`
+      `${invalidBatchCropReferences.length} batch(es) have a missing or malformed crop reference.`
+    );
+  }
+
+  if (batchCategoryMismatches.length > 0) {
+    reasons.push(
+      `${batchCategoryMismatches.length} linked batch(es) have category mismatches requiring reconciliation.`
     );
   }
 
@@ -951,12 +1001,55 @@ export function readMongoConnectionUrl(
   return mongodbUrl;
 }
 
-async function writeReportFile(
+function hasNodeErrorCode(error: unknown, code: string): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    (error as { code?: unknown }).code === code
+  );
+}
+
+export async function ensureReportOutputAvailable(
+  outputPath: string
+): Promise<void> {
+  try {
+    await access(outputPath);
+  } catch (error) {
+    if (hasNodeErrorCode(error, "ENOENT")) {
+      return;
+    }
+
+    throw new DryRunUsageError(
+      "Unable to verify whether the report output path is available."
+    );
+  }
+
+  throw new DryRunUsageError(
+    "Report output file already exists; refusing to overwrite."
+  );
+}
+
+export async function writeReportFile(
   outputPath: string,
   serializedReport: string
 ): Promise<void> {
   await mkdir(path.dirname(outputPath), { recursive: true });
-  await writeFile(outputPath, `${serializedReport}\n`, "utf8");
+
+  try {
+    await writeFile(outputPath, `${serializedReport}\n`, {
+      encoding: "utf8",
+      flag: "wx",
+    });
+  } catch (error) {
+    if (hasNodeErrorCode(error, "EEXIST")) {
+      throw new DryRunUsageError(
+        "Report output file already exists; refusing to overwrite."
+      );
+    }
+
+    throw error;
+  }
 }
 
 function isDirectExecution(): boolean {
@@ -982,6 +1075,10 @@ async function main(): Promise<void> {
   const outputPath = options.outputPath
     ? validateReportOutputPath(options.outputPath)
     : null;
+
+  if (outputPath) {
+    await ensureReportOutputAvailable(outputPath);
+  }
 
   // Load the project's existing dotenv configuration without printing it.
   await import("../config/env.js");

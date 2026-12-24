@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  readFile,
+  rm,
+  writeFile as writeFileToDisk,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import {
   createCropMigrationDryRunReport,
+  ensureReportOutputAvailable,
   parseDryRunArguments,
   readDryRunSnapshot,
   readMongoConnectionUrl,
@@ -10,8 +18,15 @@ import {
   resolveCropSeason,
   serializeDryRunReport,
   validateReportOutputPath,
+  writeReportFile,
   type DryRunSnapshot,
 } from "../src/scripts/crop-migration-dry-run.js";
+
+const CROP_A_ID = "64b000000000000000000001";
+const CROP_B_ID = "64b000000000000000000002";
+const CROP_C_ID = "64b000000000000000000003";
+const MISSING_CROP_ID = "64b0000000000000000000ff";
+const READY_CROP_ID = "64b000000000000000000010";
 
 function buildSnapshot(
   overrides: Partial<DryRunSnapshot> = {}
@@ -336,18 +351,114 @@ test("season resolution requires manual review for conflicts, invalid types, and
   assert.equal(report.readiness.status, "NEEDS_REVIEW");
 });
 
+test("season whitespace normalization and existing/legacy conflicts are fully reported", () => {
+  assert.deepEqual(
+    resolveCropSeason({
+      _id: "crop-whitespace",
+      season: "  May to July  ",
+    }),
+    {
+      state: "CHANGE",
+      beforeSeason: "  May to July  ",
+      beforeSeasons: null,
+      after: "May to July",
+      reason: "NORMALIZE_SEASON_WHITESPACE",
+    }
+  );
+
+  assert.deepEqual(
+    resolveCropSeason({
+      _id: "crop-whitespace-and-legacy",
+      season: " May to July ",
+      seasons: ["  May to July  "],
+    }),
+    {
+      state: "CHANGE",
+      beforeSeason: " May to July ",
+      beforeSeasons: ["  May to July  "],
+      after: "May to July",
+      reason: "NORMALIZE_SEASON_WHITESPACE",
+    }
+  );
+
+  const report = createCropMigrationDryRunReport(
+    buildSnapshot({
+      crops: [
+        {
+          _id: "crop-whitespace",
+          name: "Whitespace Season",
+          category: "Fruit",
+          season: "  May to July  ",
+        },
+        {
+          _id: "crop-legacy-whitespace",
+          name: "Legacy Whitespace",
+          category: "Fruit",
+          seasons: ["  May  ", " June "],
+        },
+        {
+          _id: "crop-conflict",
+          name: "Conflicting Season",
+          category: "Fruit",
+          season: " May to July ",
+          seasons: ["June to August"],
+        },
+      ],
+    })
+  );
+
+  assert.deepEqual(report.proposedSeasonChanges, [
+    {
+      cropId: "crop-whitespace",
+      cropName: "Whitespace Season",
+      before: {
+        season: "  May to July  ",
+        seasons: null,
+      },
+      after: {
+        season: "May to July",
+      },
+      reason: "NORMALIZE_SEASON_WHITESPACE",
+    },
+    {
+      cropId: "crop-legacy-whitespace",
+      cropName: "Legacy Whitespace",
+      before: {
+        season: null,
+        seasons: ["  May  ", " June "],
+      },
+      after: {
+        season: "May, June",
+      },
+      reason: "JOIN_LEGACY_SEASONS",
+    },
+  ]);
+  assert.deepEqual(report.invalidSeasonRecords, [
+    {
+      cropId: "crop-conflict",
+      cropName: "Conflicting Season",
+      season: " May to July ",
+      seasons: ["June to August"],
+      reason: "CONFLICTING_SEASON_VALUES",
+    },
+  ]);
+  assert.equal(report.summary.proposedSeasonChangeCount, 2);
+  assert.equal(report.summary.invalidSeasonRecordCount, 1);
+  assert.equal(report.readiness.status, "NEEDS_REVIEW");
+});
+
 test("batch analysis reports mismatches, dangling references, invalid refs, and manual crop blocks", () => {
   const report = createCropMigrationDryRunReport(
     buildSnapshot({
       crops: [
-        { _id: "crop-a", name: "Mango", category: "Fruits" },
-        { _id: "crop-b", name: "Rice", category: "Rice & Grain" },
-        { _id: "crop-c", name: "Flowers", category: "Flowers" },
+        { _id: CROP_A_ID, name: "Mango", category: "Fruits" },
+        { _id: CROP_B_ID, name: "Rice", category: "Rice & Grain" },
+        { _id: CROP_C_ID, name: "Flowers", category: "Flowers" },
       ],
       batches: [
         {
           _id: "batch-1",
-          cropId: "crop-a",
+          cropId: CROP_A_ID,
           cropName: "Mango",
           category: "Fruits",
           status: "delivered",
@@ -357,14 +468,14 @@ test("batch analysis reports mismatches, dangling references, invalid refs, and 
         },
         {
           _id: "batch-2",
-          cropId: "crop-b",
+          cropId: CROP_B_ID,
           cropName: "Rice",
           category: "Rice & Grain",
           status: "open",
         },
         {
           _id: "batch-3",
-          cropId: "missing-crop",
+          cropId: MISSING_CROP_ID,
           cropName: "Ghost",
           category: "Fruit",
           status: "open",
@@ -378,7 +489,7 @@ test("batch analysis reports mismatches, dangling references, invalid refs, and 
         },
         {
           _id: "batch-5",
-          cropId: "crop-c",
+          cropId: CROP_C_ID,
           cropName: "Flowers",
           category: "Flowers",
           status: "open",
@@ -390,7 +501,7 @@ test("batch analysis reports mismatches, dangling references, invalid refs, and 
   assert.deepEqual(report.batchCategoryMismatches, [
     {
       batchId: "batch-1",
-      cropId: "crop-a",
+      cropId: CROP_A_ID,
       cropName: "Mango",
       cropCategory: "Fruit",
       batchStatus: "delivered",
@@ -403,7 +514,7 @@ test("batch analysis reports mismatches, dangling references, invalid refs, and 
   assert.deepEqual(report.danglingBatchReferences, [
     {
       batchId: "batch-3",
-      cropId: "missing-crop",
+      cropId: MISSING_CROP_ID,
       batchStatus: "open",
       category: "Fruit",
       reason: "CROP_NOT_FOUND",
@@ -415,7 +526,7 @@ test("batch analysis reports mismatches, dangling references, invalid refs, and 
       cropId: null,
       batchStatus: "cancelled",
       category: "Fruit",
-      reason: "MISSING_OR_INVALID_CROP_REFERENCE",
+      reason: "MISSING_CROP_REFERENCE",
     },
   ]);
   assert.deepEqual(
@@ -427,7 +538,7 @@ test("batch analysis reports mismatches, dangling references, invalid refs, and 
     [
       {
         batchId: "batch-5",
-        cropId: "crop-c",
+        cropId: CROP_C_ID,
         reason: "CROP_CATEGORY_REQUIRES_MANUAL_REVIEW",
       },
     ]
@@ -445,6 +556,103 @@ test("batch analysis reports mismatches, dangling references, invalid refs, and 
   assert.equal(serialized.includes("private@example.com"), false);
   assert.equal(serialized.includes("Private Farmer"), false);
   assert.equal(serialized.includes("Private Farm"), false);
+});
+
+test("malformed batch references are distinct from valid ObjectId references", () => {
+  const report = createCropMigrationDryRunReport(
+    buildSnapshot({
+      crops: [{ _id: CROP_A_ID, name: "Mango", category: "Fruit" }],
+      batches: [
+        {
+          _id: "batch-uppercase-object-id",
+          cropId: CROP_A_ID.toUpperCase(),
+          category: "Fruit",
+          status: "open",
+        },
+        {
+          _id: "batch-object-id-instance",
+          cropId: { toHexString: () => CROP_A_ID },
+          category: "Fruit",
+          status: "open",
+        },
+        {
+          _id: "batch-dangling-object-id",
+          cropId: MISSING_CROP_ID,
+          category: "Fruit",
+          status: "open",
+        },
+        {
+          _id: "batch-malformed-string",
+          cropId: "not-an-object-id",
+          category: "Fruit",
+          status: "open",
+        },
+        {
+          _id: "batch-malformed-number",
+          cropId: 12345,
+          category: "Fruit",
+          status: "open",
+        },
+        {
+          _id: "batch-missing-null",
+          cropId: null,
+          category: "Fruit",
+          status: "open",
+        },
+        {
+          _id: "batch-missing-whitespace",
+          cropId: "   ",
+          category: "Fruit",
+          status: "open",
+        },
+      ],
+    })
+  );
+
+  assert.deepEqual(report.danglingBatchReferences, [
+    {
+      batchId: "batch-dangling-object-id",
+      cropId: MISSING_CROP_ID,
+      batchStatus: "open",
+      category: "Fruit",
+      reason: "CROP_NOT_FOUND",
+    },
+  ]);
+  assert.deepEqual(report.invalidBatchCropReferences, [
+    {
+      batchId: "batch-malformed-string",
+      cropId: "not-an-object-id",
+      batchStatus: "open",
+      category: "Fruit",
+      reason: "MALFORMED_CROP_REFERENCE",
+    },
+    {
+      batchId: "batch-malformed-number",
+      cropId: 12345,
+      batchStatus: "open",
+      category: "Fruit",
+      reason: "MALFORMED_CROP_REFERENCE",
+    },
+    {
+      batchId: "batch-missing-null",
+      cropId: null,
+      batchStatus: "open",
+      category: "Fruit",
+      reason: "MISSING_CROP_REFERENCE",
+    },
+    {
+      batchId: "batch-missing-whitespace",
+      cropId: "   ",
+      batchStatus: "open",
+      category: "Fruit",
+      reason: "MISSING_CROP_REFERENCE",
+    },
+  ]);
+  assert.equal(report.summary.danglingBatchReferenceCount, 1);
+  assert.equal(report.summary.invalidBatchCropReferenceCount, 4);
+  assert.equal(report.summary.batchCategoryMismatchCount, 0);
+  assert.equal(report.summary.batchesAwaitingCropCategoryResolutionCount, 0);
+  assert.equal(report.readiness.status, "NEEDS_REVIEW");
 });
 
 test("duplicate normalized crop names and index checks are reported", () => {
@@ -496,9 +704,14 @@ test("duplicate normalized crop names and index checks are reported", () => {
 test("readiness is READY when there are no blockers", () => {
   const report = createCropMigrationDryRunReport(
     buildSnapshot({
-      crops: [{ _id: "crop-1", name: "Mango", category: "Fruit" }],
+      crops: [{ _id: READY_CROP_ID, name: "Mango", category: "Fruit" }],
       batches: [
-        { _id: "batch-1", cropId: "crop-1", category: "Fruit", status: "open" },
+        {
+          _id: "batch-1",
+          cropId: READY_CROP_ID,
+          category: "Fruit",
+          status: "open",
+        },
       ],
     }),
     { generatedAt: "2026-01-01T00:00:00.000Z" }
@@ -511,6 +724,31 @@ test("readiness is READY when there are no blockers", () => {
   assert.equal(report.summary.totalBatches, 1);
   assert.equal(report.summary.proposedCategoryChangeCount, 0);
   assert.equal(report.summary.batchCategoryMismatchCount, 0);
+});
+
+test("readiness is NEEDS_REVIEW when linked batches have category mismatches", () => {
+  const report = createCropMigrationDryRunReport(
+    buildSnapshot({
+      crops: [{ _id: READY_CROP_ID, name: "Mango", category: "Fruit" }],
+      batches: [
+        {
+          _id: "batch-mismatch",
+          cropId: READY_CROP_ID,
+          category: "Vegetable",
+          status: "delivered",
+        },
+      ],
+    }),
+    { generatedAt: "2026-01-01T00:00:00.000Z" }
+  );
+
+  assert.equal(report.readiness.status, "NEEDS_REVIEW");
+  assert.equal(report.summary.batchCategoryMismatchCount, 1);
+  assert.equal(report.batchCategoryMismatches.length, 1);
+  assert.match(
+    report.readiness.reasons.join(" "),
+    /linked batch\(es\) have category mismatches/i
+  );
 });
 
 test("CLI options support only output and help and protect sensitive paths", () => {
@@ -557,6 +795,37 @@ test("CLI options support only output and help and protect sensitive paths", () 
     }),
     "mongodb://example.invalid/test"
   );
+});
+
+test("report output refuses to overwrite an existing file", async () => {
+  const tempDirectory = await mkdtemp(
+    path.join(tmpdir(), "krishihaat-crop-dry-run-")
+  );
+
+  try {
+    const existingReportPath = path.join(tempDirectory, "existing-report.json");
+    await writeFileToDisk(existingReportPath, "original report", "utf8");
+
+    await assert.rejects(
+      () => ensureReportOutputAvailable(existingReportPath),
+      /already exists/i
+    );
+    await assert.rejects(
+      () => writeReportFile(existingReportPath, '{"replacement":true}'),
+      /already exists/i
+    );
+    assert.equal(
+      await readFile(existingReportPath, "utf8"),
+      "original report"
+    );
+
+    const newReportPath = path.join(tempDirectory, "nested", "new-report.json");
+    await ensureReportOutputAvailable(newReportPath);
+    await writeReportFile(newReportPath, '{"safe":true}');
+    assert.equal(await readFile(newReportPath, "utf8"), '{"safe":true}\n');
+  } finally {
+    await rm(tempDirectory, { recursive: true, force: true });
+  }
 });
 
 test("dry-run script source contains no database write operations", async () => {
