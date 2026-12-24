@@ -11,7 +11,10 @@ import {
 } from "../src/modules/batch/batch.controller.js";
 import { BatchModel } from "../src/modules/batch/batch.model.js";
 import { getCropById } from "../src/modules/crop/crop.controller.js";
-import { CropModel } from "../src/modules/crop/crop.model.js";
+import {
+  CROP_CATEGORIES,
+  CropModel,
+} from "../src/modules/crop/crop.model.js";
 import { getOperatorBatches } from "../src/modules/operator/operator.controller.js";
 import { UserModel } from "../src/modules/user/user.model.js";
 
@@ -27,16 +30,12 @@ type FakeUser = {
 type FakeCrop = {
   _id: Types.ObjectId;
   name: string;
-  slug: string;
   category: string;
-  varieties: string[];
-  originDistricts: string[];
-  seasons: string[];
+  season: string;
   image: string;
   description?: string;
   isActive: boolean;
   createdAt: Date;
-  updatedAt: Date;
 };
 
 type FakeBatch = Record<string, unknown> & {
@@ -328,16 +327,12 @@ function seedData(): {
   const crop: FakeCrop = {
     _id: cropId,
     name: "Himsagar Mango",
-    slug: "himsagar-mango",
-    category: "Fruits",
-    varieties: ["Himsagar"],
-    originDistricts: ["Rajshahi"],
-    seasons: ["May to July"],
+    category: "Fruit",
+    season: "May to July",
     image: "https://example.com/crops/himsagar-mango.jpg",
     description: "Sweet and aromatic seasonal mangoes.",
     isActive: true,
     createdAt: new Date("2026-01-01T00:00:00.000Z"),
-    updatedAt: new Date("2026-01-01T00:00:00.000Z"),
   };
 
   const operator: FakeUser = {
@@ -632,6 +627,28 @@ test("verified operator creates a batch from an existing active crop and retriev
     (publicCrop.payload as { data: FakeCrop }).data._id.toString(),
     cropId.toString()
   );
+});
+
+test("batch creation copies every valid crop category onto the created batch", async () => {
+  const { operatorId, cropId } = seedData();
+
+  for (const category of CROP_CATEGORIES) {
+    crops[0].category = category;
+
+    const result = await callHandler(
+      createBatch,
+      createVerifiedOperatorRequest(operatorId, createBatchBody(cropId))
+    );
+
+    assert.equal(result.nextError, undefined);
+    assert.equal(result.status, 201);
+    const payload = result.payload as {
+      data: { category: string };
+    };
+    assert.equal(payload.data.category, category);
+  }
+
+  assert.equal(batches.length, CROP_CATEGORIES.length);
 });
 
 test("create batch rejects malformed crop IDs with a safe 400 error before querying crops", async () => {

@@ -704,7 +704,7 @@ test("GET /api/admin/stats returns aggregated counts, VALID-only revenue, and re
   ];
   const fruitBatch = createBatch({ category: "Fruit", status: "open" });
   const vegetableBatch = createBatch({
-    category: "Vegetables",
+    category: "Vegetable",
     status: "dispatched",
   });
   const cancelledBatch = createBatch({
@@ -743,7 +743,7 @@ test("GET /api/admin/stats returns aggregated counts, VALID-only revenue, and re
     currency: "BDT",
     data: [
       { category: "Fruit", revenue: 150, paymentCount: 2 },
-      { category: "Vegetables", revenue: 75, paymentCount: 1 },
+      { category: "Vegetable", revenue: 75, paymentCount: 1 },
     ],
   });
 });

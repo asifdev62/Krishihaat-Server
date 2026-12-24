@@ -9,7 +9,6 @@ import { BatchModel } from "../src/modules/batch/batch.model.js";
 type FakeCrop = {
   _id: Types.ObjectId;
   name: string;
-  slug: string;
   isActive: boolean;
 };
 

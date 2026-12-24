@@ -1,13 +1,17 @@
 import mongoose, { Types } from "mongoose";
 import { BatchModel } from "../batch/batch.model.js";
-import { CropModel, type Crop, type CropDocument } from "./crop.model.js";
+import {
+  CropModel,
+  isCropCategory,
+  type Crop,
+  type CropDocument,
+} from "./crop.model.js";
 
 export type CropServiceErrorCode =
   | "CROP_INVALID_ID"
   | "CROP_NOT_FOUND"
   | "CROP_IN_USE"
   | "CROP_DUPLICATE_NAME"
-  | "CROP_DUPLICATE_SLUG"
   | "CROP_DUPLICATE"
   | "CROP_VALIDATION_ERROR"
   | "CROP_DATABASE_ERROR";
@@ -31,20 +35,14 @@ export class CropServiceError extends Error {
   }
 }
 
-export type CreateCropInput = Pick<
-  Crop,
-  "name" | "slug" | "category" | "image"
-> &
-  Partial<
-    Pick<
-      Crop,
-      | "varieties"
-      | "originDistricts"
-      | "seasons"
-      | "description"
-      | "isActive"
-    >
-  >;
+export type CreateCropInput = {
+  name: Crop["name"];
+  category: Crop["category"];
+  image?: Crop["image"];
+  season?: Crop["season"];
+  description?: Crop["description"];
+  isActive?: Crop["isActive"];
+};
 
 export type UpdateCropInput = Partial<CreateCropInput>;
 
@@ -79,18 +77,22 @@ function pickMutableFields(
     );
   }
 
-  // Only these fields are writable. Immutable fields such as _id, createdAt,
-  // and updatedAt, along with unknown fields, are intentionally ignored.
+  // Only these fields are writable. Immutable fields such as _id and
+  // createdAt, along with unknown fields, are intentionally ignored.
   const sanitized: UpdateCropInput = {};
 
   if (input.name !== undefined) sanitized.name = input.name;
-  if (input.slug !== undefined) sanitized.slug = input.slug;
   if (input.category !== undefined) sanitized.category = input.category;
-  if (input.varieties !== undefined) sanitized.varieties = input.varieties;
-  if (input.originDistricts !== undefined) {
-    sanitized.originDistricts = input.originDistricts;
+  if (input.season !== undefined) {
+    if (typeof input.season !== "string") {
+      throw new CropServiceError(
+        "CROP_VALIDATION_ERROR",
+        "Crop validation failed.",
+        { season: "Crop season must be a single string." }
+      );
+    }
+    sanitized.season = input.season;
   }
-  if (input.seasons !== undefined) sanitized.seasons = input.seasons;
   if (input.image !== undefined) sanitized.image = input.image;
   if (input.description !== undefined) {
     sanitized.description = input.description;
@@ -131,15 +133,13 @@ function getDuplicateKeyError(
 
 function getDuplicateField(
   error: DuplicateKeyErrorLike
-): "name" | "slug" | undefined {
+): "name" | undefined {
   if (error.keyPattern && isRecord(error.keyPattern)) {
     if ("name" in error.keyPattern) return "name";
-    if ("slug" in error.keyPattern) return "slug";
   }
 
   if (error.keyValue && isRecord(error.keyValue)) {
     if ("name" in error.keyValue) return "name";
-    if ("slug" in error.keyValue) return "slug";
   }
 
   return undefined;
@@ -158,13 +158,6 @@ function normalizeCropError(error: unknown): CropServiceError {
       return new CropServiceError(
         "CROP_DUPLICATE_NAME",
         "A crop with this name already exists."
-      );
-    }
-
-    if (field === "slug") {
-      return new CropServiceError(
-        "CROP_DUPLICATE_SLUG",
-        "A crop with this slug already exists."
       );
     }
 
@@ -254,6 +247,12 @@ export async function getAllCrops(
 
     const category = filters.category.trim();
     if (category.length > 0) {
+      if (!isCropCategory(category)) {
+        throw new CropServiceError(
+          "CROP_VALIDATION_ERROR",
+          "Category filter must be one of: Fruit, Vegetable, Rice & Grain, Fish, Honey & Dairy, Spice."
+        );
+      }
       query.category = category;
     }
   }
