@@ -632,6 +632,7 @@ test("service handles empty Gemini replies, provider rate limits and database fa
 });
 
 test("mapGeminiProviderError maps provider status and network failures to safe codes", () => {
+  assert.equal(DEFAULT_GEMINI_MODEL, "gemini-3.5-flash-lite");
   assert.equal(
     mapGeminiProviderError(Object.assign(new Error("quota"), { status: 429 })).code,
     "AI_PROVIDER_RATE_LIMITED"
@@ -639,6 +640,20 @@ test("mapGeminiProviderError maps provider status and network failures to safe c
   assert.equal(
     mapGeminiProviderError(Object.assign(new Error("bad key"), { status: 401 })).code,
     "AI_CONFIGURATION_ERROR"
+  );
+  assert.equal(
+    mapGeminiProviderError(
+      Object.assign(new Error("API key not valid. Please pass a valid API key."), {
+        status: 400,
+      })
+    ).code,
+    "AI_CONFIGURATION_ERROR"
+  );
+  assert.equal(
+    mapGeminiProviderError(
+      Object.assign(new Error("Invalid model parameter."), { status: 400 })
+    ).code,
+    "AI_PROVIDER_ERROR"
   );
   assert.equal(
     mapGeminiProviderError(Object.assign(new Error("down"), { status: 503 })).code,

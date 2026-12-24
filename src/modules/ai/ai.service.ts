@@ -5,7 +5,7 @@ import {
   type CompactBatchContext,
 } from "./ai.prompt.js";
 
-export const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+export const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
 export const AI_MAX_MESSAGE_LENGTH = 1_000;
 export const AI_MAX_HISTORY_MESSAGES = 10;
 export const AI_MAX_HISTORY_ITEM_LENGTH = 2_000;
@@ -307,12 +307,35 @@ function getProviderErrorStatus(error: unknown): number | null {
   return null;
 }
 
+function getProviderErrorMessage(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+
+  if (isRecord(error) && typeof error.message === "string") {
+    return error.message;
+  }
+
+  return "";
+}
+
 export function mapGeminiProviderError(error: unknown): AiServiceError {
   if (error instanceof AiServiceError) {
     return error;
   }
 
   const status = getProviderErrorStatus(error);
+  const providerMessage = getProviderErrorMessage(error);
+
+  if (
+    status === 400 &&
+    /api[\s_-]*key/i.test(providerMessage)
+  ) {
+    return new AiServiceError(
+      "AI_CONFIGURATION_ERROR",
+      "The AI assistant is not configured correctly right now. Please try again later."
+    );
+  }
 
   if (status === 429) {
     return new AiServiceError(
