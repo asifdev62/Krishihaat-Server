@@ -334,10 +334,10 @@ For frontend developers, this means:
 
 SSLCommerz integration is implemented in `src/modules/payment/sslcommerz.ts` and used by `order.service.ts` and `payment.service.ts`.
 
-- `SSLCOMMERZ_IS_SANDBOX=true` (the default when unset or empty) uses `https://sandbox.sslcommerz.com`.
-- `SSLCOMMERZ_IS_SANDBOX=false` uses `https://securepay.sslcommerz.com`. Production deployment must explicitly set this to `false` and use live store credentials.
-- `SSLCOMMERZ_STORE_ID` and `SSLCOMMERZ_STORE_PASSWORD` are required when initializing a checkout, validating a success callback, or querying a transaction. They are read lazily at request time, so missing values do not prevent server startup but cause order/payment operations to fail with safe configuration errors.
-- `SSLCOMMERZ_SUCCESS_URL`, `SSLCOMMERZ_FAIL_URL`, and `SSLCOMMERZ_CANCEL_URL` are validated at startup and sent to SSLCommerz as callback URLs. In production they must be public HTTPS URLs and must not point to localhost.
+- `SSLCOMMERZ_IS_SANDBOX=true` (the default when unset or empty) uses `https://sandbox.sslcommerz.com`. Keep this set to `true` for this project's Sandbox deployment.
+- `SSLCOMMERZ_IS_SANDBOX=false` uses `https://securepay.sslcommerz.com` (Live mode). Do not switch KrishiHaat to Live mode for this deployment.
+- `SSLCOMMERZ_STORE_ID` and `SSLCOMMERZ_STORE_PASSWORD` are required when initializing a checkout, validating a success callback, or querying a transaction. Use sandbox store credentials for this deployment. They are read lazily at request time, so missing values do not prevent server startup but cause order/payment operations to fail with safe configuration errors.
+- `SSLCOMMERZ_SUCCESS_URL`, `SSLCOMMERZ_FAIL_URL`, and `SSLCOMMERZ_CANCEL_URL` are validated at startup and sent to SSLCommerz as callback URLs. In production they must be public HTTPS URLs on the deployed backend origin and must not point to localhost. Keep the callback paths as `/api/payments/success`, `/api/payments/fail`, and `/api/payments/cancel`.
 - Currency is BDT only; order totals must be between **10.00 and 500,000.00 BDT**.
 
 ### Checkout Sequence
@@ -399,7 +399,7 @@ The AI module lives in `src/modules/ai/`:
 - History: optional array of up to 10 messages with roles `user` or `assistant`; each content item is at most 2,000 characters; combined history is at most 6,000 characters.
 - Live batch context: up to 30 batches matching `status: "open"`, `availableKg > 0`, and `harvestDate >= now`, sorted by harvest date; only selected public batch facts are included in the prompt.
 - Rate limit: **10 requests per minute per authenticated buyer**, tracked in memory per backend process.
-- Gemini generation: model defaults to `gemini-2.5-flash` (overridable through `GEMINI_MODEL`), `temperature: 0.3`, `maxOutputTokens: 700`, and a 20-second abort timeout.
+- Gemini generation: model defaults to `gemini-3.5-flash-lite` (overridable through `GEMINI_MODEL`), `temperature: 0.3`, `maxOutputTokens: 700`, and a 20-second abort timeout.
 
 ### Behavior and Prompt Guardrails
 
@@ -413,7 +413,7 @@ The AI module lives in `src/modules/ai/`:
 ### Vertex/API Configuration
 
 - `GEMINI_API_KEY` is required for AI requests and is read at request time. If missing, order creation and other features continue to work, while assistant requests return a safe service-unavailable response.
-- `GEMINI_MODEL` is optional, defaults to `gemini-2.5-flash`, must be 200 characters or fewer, and must not contain whitespace; invalid values return a configuration error.
+- `GEMINI_MODEL` is optional, defaults to `gemini-3.5-flash-lite`, must be 200 characters or fewer, and must not contain whitespace; invalid values return a configuration error.
 
 > **Verification note:** Backend AI tests inject mocked generators and never call the live Gemini API. Live responses require a valid `GEMINI_API_KEY` and network access to Google's API.
 
@@ -432,12 +432,12 @@ Backend variables belong in `.env` for local development or in the hosting platf
 | `BETTER_AUTH_URL` | Required at startup | — | Valid HTTP/HTTPS URL of the **frontend** Better Auth service. Used as JWT issuer, JWT audience, and JWKS base (`${BETTER_AUTH_URL}/api/auth/jwks`). Must match the frontend value. |
 | `SSLCOMMERZ_STORE_ID` | Required for payment operations | Read lazily | SSLCommerz store identifier. Missing value causes safe payment configuration errors at request time, not startup. Never expose to the browser. |
 | `SSLCOMMERZ_STORE_PASSWORD` | Required for payment operations | Read lazily | SSLCommerz store password. Missing value causes safe payment configuration errors. Never commit or log. |
-| `SSLCOMMERZ_IS_SANDBOX` | Optional | `true` | Accepts `true`/`1`/`yes` for sandbox, or `false`/`0`/`no` for production. Any other value causes a configuration error when SSLCommerz is used. Set `false` for live payments. |
-| `SSLCOMMERZ_SUCCESS_URL` | Required at startup | — | Public URL of `POST /api/payments/success`. Must be HTTP/HTTPS; in production must be HTTPS and non-localhost. Example local value: `http://localhost:5000/api/payments/success`. |
+| `SSLCOMMERZ_IS_SANDBOX` | Optional | `true` | Accepts `true`/`1`/`yes` for sandbox, or `false`/`0`/`no` for live mode. Any other value causes a configuration error when SSLCommerz is used. Keep `true` for this project's Sandbox deployment; do not switch to Live mode. |
+| `SSLCOMMERZ_SUCCESS_URL` | Required at startup | — | Public URL of `POST /api/payments/success`. Must be HTTP/HTTPS; in production must be HTTPS and non-localhost on the deployed backend origin. Example local value: `http://localhost:5000/api/payments/success`. |
 | `SSLCOMMERZ_FAIL_URL` | Required at startup | — | Public URL of `POST /api/payments/fail`. Same validation as above. |
 | `SSLCOMMERZ_CANCEL_URL` | Required at startup | — | Public URL of `POST /api/payments/cancel`. Same validation as above. |
 | `GEMINI_API_KEY` | Optional until AI is used | Read lazily | Google Gemini API key for the Harvest Assistant. Missing value returns a safe `503` for assistant requests. Never expose to the browser. |
-| `GEMINI_MODEL` | Optional | `gemini-2.5-flash` | Optional Gemini model ID. Must be 200 characters or fewer without whitespace. Invalid values return a configuration error. |
+| `GEMINI_MODEL` | Optional | `gemini-3.5-flash-lite` | Optional Gemini model ID. Must be 200 characters or fewer without whitespace. Invalid values return a configuration error. |
 
 ### Variables Present in `.env.example` but Not Read by Backend Code
 
@@ -479,7 +479,7 @@ SSLCOMMERZ_CANCEL_URL=http://localhost:5000/api/payments/cancel
 
 ### Prerequisites
 
-- **Node.js** and **npm** (a recent Node.js LTS/current release; the project uses ESM, native `fetch`, and `tsx`).
+- **Node.js** `20.19.0` or newer and **npm** (Next.js 16 requires `>=20.9.0` and Mongoose 9 requires `>=20.19.0`; the project uses ESM, native `fetch`, and `tsx`).
 - **MongoDB** database. Use a replica set or **MongoDB Atlas** to support transactions used by payments and batch lifecycle operations.
 - The **frontend** application running with Better Auth configured and reachable at `BETTER_AUTH_URL`.
 - For end-to-end checkout: valid **SSLCommerz sandbox** store credentials and reachable callback URLs.
@@ -572,8 +572,6 @@ The backend tests cover:
 
 All external gateway and Gemini calls in tests are mocked; no live SSLCommerz or Gemini calls are made.
 
-> **Testing note:** The current `package.json` `test` script includes `tests/operator-batch-creation.test.ts`. Ensure that file exists in your checkout before running `npm test`; if it is absent, the Node test runner will fail to start until the script or file set is aligned.
-
 Before deploying, run both `npm run typecheck` and `npm run build`.
 
 ---
@@ -602,27 +600,30 @@ Operational security notes:
 
 ## Deployment Notes
 
-- **Build and start**: run `npm run build`, then `npm start` (`node dist/server.js`). Ensure `dist/` and production dependencies are present. Reverse proxies must forward the public HTTPS traffic and preserve request methods/bodies for `POST` payment callbacks.
-- **Production environment**:
+- **Build and start**: use a Node.js `>=20.19.0` runtime, run `npm ci` and `npm run build`, then `npm start` (`node dist/server.js`). Ensure `dist/` and production dependencies are present. Reverse proxies must preserve the public HTTPS scheme and forward request methods/bodies for `POST` payment callbacks (some hosts require trusting the proxy or preserving HTTPS redirects).
+- **Production environment**: configure these in the hosting platform; do not commit or rely on a local `.env`.
   - `NODE_ENV=production`
-  - `CLIENT_URL` set to the canonical public frontend HTTPS origin (first entry is used for redirects; additional comma-separated origins are allowed)
-  - `MONGODB_URL` pointing to a MongoDB Atlas/replica set cluster
-  - `BETTER_AUTH_URL` set to the public HTTPS frontend origin hosting Better Auth `/api/auth`
-  - `SSLCOMMERZ_SUCCESS_URL`, `SSLCOMMERZ_FAIL_URL`, and `SSLCOMMERZ_CANCEL_URL` set to public HTTPS backend callback URLs (no localhost)
-  - `SSLCOMMERZ_STORE_ID`, `SSLCOMMERZ_STORE_PASSWORD`, and `SSLCOMMERZ_IS_SANDBOX=false` for live payments
-  - `GEMINI_API_KEY` and optional `GEMINI_MODEL` for the AI assistant
+  - `PORT` set by the hosting platform when required (defaults to `5000`)
+  - `CLIENT_URL` set to the canonical public frontend HTTPS origin (first entry is used for payment redirects; additional comma-separated origins are allowed)
+  - `MONGODB_URL` pointing to a MongoDB Atlas/replica set cluster shared with the frontend
+  - `BETTER_AUTH_URL` set to the public HTTPS frontend origin hosting Better Auth `/api/auth` (must match the frontend's `BETTER_AUTH_URL`)
+  - `SSLCOMMERZ_SUCCESS_URL`, `SSLCOMMERZ_FAIL_URL`, and `SSLCOMMERZ_CANCEL_URL` set to the deployed backend's public HTTPS origin plus `/api/payments/success`, `/api/payments/fail`, and `/api/payments/cancel` (never localhost)
+  - `SSLCOMMERZ_STORE_ID` and `SSLCOMMERZ_STORE_PASSWORD` with sandbox credentials, and `SSLCOMMERZ_IS_SANDBOX=true` (keep Sandbox mode unchanged; do not switch to Live mode)
+  - `GEMINI_API_KEY` and optional `GEMINI_MODEL` (defaults to `gemini-3.5-flash-lite`) for the AI assistant
+- **Frontend alignment**: set frontend `NEXT_PUBLIC_API_URL` to this backend's public HTTPS origin, frontend `NEXT_PUBLIC_SITE_URL` and `BETTER_AUTH_URL` to the frontend public HTTPS origin, and optionally frontend `BETTER_AUTH_TRUSTED_ORIGINS` for additional production origins. Add the frontend production domain to `CLIENT_URL`; reloading protected frontend routes waits for the BetterAuth session check before redirecting.
 - **Network reachability**:
   - Backend → frontend `/api/auth/jwks` (JWT verification)
-  - Backend → SSLCommerz validation/query APIs
+  - Backend → SSLCommerz sandbox validation/query APIs
   - Backend → Gemini API (if AI is enabled)
   - Browser/frontend → backend API (`NEXT_PUBLIC_API_URL`)
-  - SSLCommerz checkout flow → backend callback URLs
+  - SSLCommerz sandbox checkout flow → deployed backend callback URLs
+- **Submission data**: promote a real deployment admin account in the shared `user` collection and create/verify the operator and buyer accounts needed for testing. Fill the live frontend/API URLs and demo credentials in the README placeholders only after deployment; do not invent URLs or commit credentials.
 - **Database**: use MongoDB Atlas or a replica set for transactions; configure backups, monitoring, and least-privilege database users.
 - **First admin**: promote an account in the shared `user` collection after deployment; no admin seed script exists.
 - **Scaling**: the Harvest Assistant rate limit is stored in memory per process. With multiple backend instances, requests can exceed the per-process limit; use sticky sessions or replace it with a shared store if strict global limits are required.
 - **Health check**: expose/use `GET /api/health` for load balancer or platform health checks.
 - **Graceful shutdown**: the server handles `SIGINT` and `SIGTERM` by closing the HTTP server and disconnecting Mongoose; ensure the hosting platform sends termination signals and allows enough drain time.
-- **Do not** deploy with sandbox credentials if real payments are intended, and do not expose backend secrets through frontend environment variables.
+- **Do not** switch `SSLCOMMERZ_IS_SANDBOX` to `false`/Live mode for this deployment, and do not expose backend secrets through frontend environment variables.
 
 ---
 
@@ -635,5 +636,4 @@ Operational security notes:
 - **No order-level logistics tracking**: dispatch/delivery state is driven by batch status transitions; there is no courier integration or per-order delivery workflow.
 - **AI assistant**: stateless conversation, 30-batch context cap, 20-second provider timeout, in-memory rate limiting, and no streaming; live Gemini responses are not verified by automated tests.
 - **Messaging/queue infrastructure**: payment, batch, and admin operations run synchronously in HTTP requests; there is no background job queue.
-- **Test-suite caveat**: `tests/operator-batch-creation.test.ts` is referenced by the `test` script but is currently absent from tracked files in this checkout; keep the repository test file list in sync before relying on `npm test` in a clean clone.
 - **External integration verification**: end-to-end SSLCommerz sandbox checkout and live Gemini response checks require real credentials and deployed/running services and are not asserted by the automated suite.
