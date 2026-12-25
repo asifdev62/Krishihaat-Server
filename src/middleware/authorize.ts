@@ -1,6 +1,6 @@
-import type { RequestHandler, Response } from "express";
+import type { Request, RequestHandler, Response } from "express";
 import type { UserRole } from "../modules/user/user.model.js";
-import { getRequestAuth } from "../types/express.js";
+import { getRequestAuth, getRequestUser } from "../types/express.js";
 
 function sendUnauthorized(res: Response): void {
   res.status(401).json({
@@ -16,20 +16,41 @@ function sendForbidden(res: Response): void {
   });
 }
 
+type RoleState = {
+  role: UserRole;
+  isVerified: boolean;
+};
+
+function getRoleState(req: Request): RoleState | null {
+  const user = getRequestUser(req);
+
+  if (user) {
+    return { role: user.role, isVerified: user.isVerified };
+  }
+
+  const auth = getRequestAuth(req);
+
+  if (auth) {
+    return { role: auth.role, isVerified: auth.isVerified };
+  }
+
+  return null;
+}
+
 export function requireRole(
   ...allowedRoles: [UserRole, ...UserRole[]]
 ): RequestHandler {
   const allowedRoleSet = new Set<UserRole>(allowedRoles);
 
   return (req, res, next) => {
-    const auth = getRequestAuth(req);
+    const state = getRoleState(req);
 
-    if (!auth) {
+    if (!state) {
       sendUnauthorized(res);
       return;
     }
 
-    if (!allowedRoleSet.has(auth.role)) {
+    if (!allowedRoleSet.has(state.role)) {
       sendForbidden(res);
       return;
     }
@@ -40,14 +61,14 @@ export function requireRole(
 
 export function requireVerifiedOperator(): RequestHandler {
   return (req, res, next) => {
-    const auth = getRequestAuth(req);
+    const state = getRoleState(req);
 
-    if (!auth) {
+    if (!state) {
       sendUnauthorized(res);
       return;
     }
 
-    if (auth.role !== "operator" || auth.isVerified !== true) {
+    if (state.role !== "operator" || state.isVerified !== true) {
       sendForbidden(res);
       return;
     }
@@ -55,3 +76,10 @@ export function requireVerifiedOperator(): RequestHandler {
     next();
   };
 }
+
+// Requirement-named role middleware exports. verifyToken loads the fresh role
+// and verification state from MongoDB and attaches req.user, so a stale token
+// cannot elevate access after a role change.
+export const verifyUser: RequestHandler = requireRole("user");
+export const verifyAdmin: RequestHandler = requireRole("admin");
+export const verifyOperator: RequestHandler = requireVerifiedOperator();

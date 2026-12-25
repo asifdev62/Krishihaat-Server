@@ -1,6 +1,6 @@
 import { Router } from "express";
-import { authenticate } from "../../middleware/authenticate.js";
-import { requireVerifiedOperator } from "../../middleware/authorize.js";
+import { verifyToken } from "../../middleware/authenticate.js";
+import { verifyOperator } from "../../middleware/authorize.js";
 import {
   createBatch,
   deleteBatch,
@@ -14,24 +14,9 @@ import {
 export const batchRouter = Router();
 
 batchRouter.get("/", getAllBatches);
-batchRouter.get(
-  "/:id/orders",
-  authenticate,
-  requireVerifiedOperator(),
-  getBatchOrders
-);
-batchRouter.patch(
-  "/:id/status",
-  authenticate,
-  requireVerifiedOperator(),
-  updateBatchStatus
-);
+batchRouter.get("/:id/orders", verifyToken, verifyOperator, getBatchOrders);
+batchRouter.patch("/:id/status", verifyToken, verifyOperator, updateBatchStatus);
 batchRouter.get("/:id", getBatchById);
-batchRouter.post("/", authenticate, requireVerifiedOperator(), createBatch);
-batchRouter.patch("/:id", authenticate, requireVerifiedOperator(), updateBatch);
-batchRouter.delete(
-  "/:id",
-  authenticate,
-  requireVerifiedOperator(),
-  deleteBatch
-);
+batchRouter.post("/", verifyToken, verifyOperator, createBatch);
+batchRouter.patch("/:id", verifyToken, verifyOperator, updateBatch);
+batchRouter.delete("/:id", verifyToken, verifyOperator, deleteBatch);

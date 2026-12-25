@@ -2,7 +2,7 @@ import type { NextFunction, Request, Response } from "express";
 import { Types } from "mongoose";
 import { verifyAccessToken } from "../config/auth.js";
 import { findAuthenticatedUserById } from "../modules/user/user.service.js";
-import { setRequestAuth } from "../types/express.js";
+import { setRequestAuth, setRequestUser } from "../types/express.js";
 
 const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
 
@@ -57,8 +57,21 @@ export async function authenticate(
     }
 
     setRequestAuth(req, user);
+    setRequestUser(req, {
+      id: user.userId,
+      email: user.email,
+      role: user.role,
+      isVerified: user.isVerified,
+    });
     next();
   } catch (error) {
     next(error);
   }
 }
+
+/**
+ * Requirement-named JWT verification middleware.
+ * Verifies the Bearer token, loads the fresh user record, and attaches
+ * req.auth and req.user (id, email, role, isVerified).
+ */
+export const verifyToken = authenticate;

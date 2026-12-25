@@ -1,6 +1,6 @@
 import { Router } from "express";
-import { authenticate } from "../../middleware/authenticate.js";
-import { requireRole } from "../../middleware/authorize.js";
+import { verifyToken } from "../../middleware/authenticate.js";
+import { verifyAdmin } from "../../middleware/authorize.js";
 import {
   createCrop,
   deleteCrop,
@@ -13,6 +13,6 @@ export const cropRouter = Router();
 
 cropRouter.get("/", getAllCrops);
 cropRouter.get("/:id", getCropById);
-cropRouter.post("/", authenticate, requireRole("admin"), createCrop);
-cropRouter.patch("/:id", authenticate, requireRole("admin"), updateCrop);
-cropRouter.delete("/:id", authenticate, requireRole("admin"), deleteCrop);
+cropRouter.post("/", verifyToken, verifyAdmin, createCrop);
+cropRouter.patch("/:id", verifyToken, verifyAdmin, updateCrop);
+cropRouter.delete("/:id", verifyToken, verifyAdmin, deleteCrop);

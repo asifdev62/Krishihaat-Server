@@ -1,6 +1,6 @@
 import { Router } from "express";
-import { authenticate } from "../../middleware/authenticate.js";
-import { requireRole } from "../../middleware/authorize.js";
+import { verifyToken } from "../../middleware/authenticate.js";
+import { verifyUser } from "../../middleware/authorize.js";
 import {
   createOrder,
   getMyOrders,
@@ -9,6 +9,6 @@ import {
 
 export const orderRouter = Router();
 
-orderRouter.post("/", authenticate, requireRole("user"), createOrder);
-orderRouter.get("/my", authenticate, requireRole("user"), getMyOrders);
-orderRouter.get("/:id", authenticate, requireRole("user"), getOrderById);
+orderRouter.post("/", verifyToken, verifyUser, createOrder);
+orderRouter.get("/my", verifyToken, verifyUser, getMyOrders);
+orderRouter.get("/:id", verifyToken, verifyUser, getOrderById);

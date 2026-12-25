@@ -8,6 +8,7 @@ import {
 
 export interface AuthenticatedUser {
   userId: string;
+  email: string;
   role: UserRole;
   isVerified: boolean;
 }
@@ -46,6 +47,7 @@ export interface ListUsersFilters {
 }
 
 interface UserAuthRecord {
+  email?: unknown;
   role?: unknown;
   isVerified?: unknown;
 }
@@ -117,7 +119,7 @@ export async function findAuthenticatedUserById(
   userId: Types.ObjectId
 ): Promise<AuthenticatedUser | null> {
   const user = await UserModel.findById(userId)
-    .select({ _id: 1, role: 1, isVerified: 1 })
+    .select({ _id: 1, email: 1, role: 1, isVerified: 1 })
     .lean<UserAuthRecord | null>();
 
   if (!user) {
@@ -126,6 +128,7 @@ export async function findAuthenticatedUserById(
 
   return {
     userId: userId.toHexString(),
+    email: toNullableString(user.email) ?? "",
     role: isUserRole(user.role) ? user.role : "user",
     isVerified: user.isVerified === true,
   };

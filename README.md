@@ -4,7 +4,7 @@ The KrishiHaat backend is a Node.js, Express 5, TypeScript, and MongoDB REST API
 
 - **Backend repository:** [https://github.com/asifdev62/Krishihaat-Server](https://github.com/asifdev62/Krishihaat-Server)
 - **Frontend repository:** [https://github.com/asifdev62/Krishihaat-Client](https://github.com/asifdev62/Krishihaat-Client)
-- **Live API URL:** `https://your-api-url.example` *(placeholder — replace with the deployed API origin before submission)*
+- **Live API URL:** `https://your-api-url.example` *(replace with your deployed API origin before submission — see [Deployment Notes](#deployment-notes))*
 
 > **Documentation scope:** This README documents the backend API server. Frontend pages, UI guards, and browser environment variables are documented in the frontend repository README. Never commit `.env` files or real credentials.
 
@@ -45,9 +45,27 @@ The server provides the trusted business logic and data layer for KrishiHaat:
 - **Administrator analytics**: user, operator, verification, batch, revenue, and revenue-by-category statistics.
 - **Gemini AI Harvest Assistant**: a buyer-only chat endpoint that injects live open-batch data into a constrained Gemini prompt.
 
-### Demo Accounts
+### Demo Accounts and Seed Data
 
-No demo accounts, crops, or batches are seeded by this repository. Demo credential placeholders and the manual account setup workflow are documented in the frontend README.
+This repository includes an idempotent seed script at `src/scripts/seed.ts`, run with `npm run seed`. It connects to the shared `MONGODB_URL` database and creates or refreshes demo data so the live site looks complete and every flow can be tested quickly:
+
+- **Accounts**: 1 admin, 4 verified operators, 1 pending-verification operator, and 2 buyers. Credential `account` records are written with Better Auth-compatible scrypt password hashes, so the accounts can log in through the frontend immediately.
+- **Crops**: 9 active crops across Fruit, Vegetable, Rice & Grain, Fish, Honey & Dairy, and Spice.
+- **Batches**: 12 demo batches covering open in-stock batches, one sold-out open batch, one dispatched batch, one delivered batch, and one cancelled batch.
+- **Orders and payments**: paid orders in confirmed, dispatched, and delivered states with matching `VALID` payment records, so buyer, operator, and admin dashboards and charts have real data.
+
+| Role | Email | Password |
+| --- | --- | --- |
+| Admin | `admin@krishihaat.com` | `Admin@1234` |
+| Operator (verified) | `operator@krishihaat.com` | `Operator@1234` |
+| Operator (verified) | `operator2@krishihaat.com` | `Operator@1234` |
+| Operator (verified) | `operator3@krishihaat.com` | `Operator@1234` |
+| Operator (verified) | `operator4@krishihaat.com` | `Operator@1234` |
+| Operator (pending verification) | `operator5@krishihaat.com` | `Operator@1234` |
+| Buyer | `buyer@krishihaat.com` | `Buyer@1234` |
+| Buyer | `buyer2@krishihaat.com` | `Buyer@1234` |
+
+The seed script is safe to re-run: users, accounts, crops, batches, orders, and payments are upserted using deterministic emails, crop names, batch titles, and transaction IDs. It also removes obsolete legacy crop indexes (`slug_1`, `originDistricts_1`, `seasons_1`) if they still exist in the database. All seeded emails and passwords can be overridden with `SEED_*` environment variables (see [Environment Variables](#environment-variables-backend)). The seed script is never run automatically at server startup.
 
 ---
 
@@ -60,11 +78,11 @@ Next.js frontend (Better Auth / JWT issuer)
         ▼
 Express API (CORS allowlist → JSON/urlencoded parsing → routes)
         │
-        ├── authenticate middleware
+        ├── verifyToken middleware (alias of authenticate)
         │     └── jose remote JWKS verification
-        │     └── load current role/isVerified from MongoDB
+        │     └── load current email/role/isVerified from MongoDB → req.user
         │
-        ├── requireRole / requireVerifiedOperator
+        ├── verifyUser / verifyOperator / verifyAdmin role middleware
         │
         └── controller → service → Mongoose model → MongoDB
                      │
@@ -96,14 +114,16 @@ krishihaat-server/
 │   │   ├── database.ts              # Mongoose connect/disconnect helpers
 │   │   └── env.ts                   # Environment parsing and startup validation
 │   ├── middleware/
-│   │   ├── authenticate.ts          # Bearer token verification and DB user loading
-│   │   ├── authorize.ts             # requireRole and requireVerifiedOperator
+│   │   ├── authenticate.ts          # verifyToken / authenticate: Bearer token verification and DB user loading
+│   │   ├── authorize.ts             # verifyUser, verifyOperator, verifyAdmin, requireRole, requireVerifiedOperator
 │   │   └── error-handler.ts         # 404 and centralized error responses
 │   ├── routes/
 │   │   └── index.ts                 # Mounts all /api module routers
+│   ├── scripts/
+│   │   └── seed.ts                  # Idempotent demo data seed (npm run seed)
 │   ├── types/
-│   │   ├── auth.ts                  # Authenticated user types
-│   │   └── express.ts               # Request.auth getter/setter helpers
+│   │   ├── auth.ts                  # Authenticated user types (AuthContext, RequestUser)
+│   │   └── express.ts               # Request.auth / Request.user getter/setter helpers
 │   └── modules/
 │       ├── admin/                   # Admin overview stats and all-batch listing
 │       ├── ai/                      # Harvest Assistant route, controller, prompt, service, rate limit
@@ -148,14 +168,14 @@ Versions below reflect `package.json` in this repository.
 - Set `MONGODB_URL` to the MongoDB connection string. The database name is taken from the URL path.
 - The backend connects through Mongoose before listening. If the connection fails, startup aborts.
 - The frontend Better Auth configuration must use the **same database** so that the `user` collection and `_id` values used as JWT subjects exist in the database queried by the backend.
-- The backend does not run a seed script or migrations. Accounts, crops, and batches are created through the frontend Better Auth service, administrators, and verified operators.
+- The backend does not run migrations automatically. Demo accounts, crops, batches, orders, and payments can be populated with the idempotent `npm run seed` script (`src/scripts/seed.ts`); otherwise accounts, crops, and batches are created through the frontend Better Auth service, administrators, and verified operators.
 
 ### Collections
 
 | Collection | Owner / Model | Purpose and relevant fields |
 | --- | --- | --- |
-| `user` | Better Auth collection; backend `UserModel` reads/updates selected fields | Shared user records. Backend schema is deliberately permissive (`strict: false`, collection `user`) to coexist with Better Auth fields. Backend reads `name`, `email`, `image`, `district`, `role`, `isVerified`, `createdAt`, and operator `farmName`; admin verification updates only `isVerified` on operator accounts. `role` accepts `user`, `operator`, `admin`; `isVerified` defaults to `false`. |
-| `crops` | Backend `CropModel` | Master crop catalogue: `name` and `slug` (both unique), `category`, `varieties`, `originDistricts`, `seasons`, `image`, `description`, `isActive`, timestamps. Indexed on active/category and array fields. |
+| `user` | Better Auth collection; backend `UserModel` reads/updates selected fields | Shared user records. Backend schema is deliberately permissive (`strict: false`, collection `user`) to coexist with Better Auth fields. Backend reads `name`, `email`, `image`, `phone`, `district`, `address`, `role`, `isVerified`, `createdAt`, and operator `farmName`; admin verification updates only `isVerified` on operator accounts. `role` accepts `user`, `operator`, `admin`; `isVerified` defaults to `false`. |
+| `crops` | Backend `CropModel` | Master crop catalogue: `name` (unique), `category` (`Fruit`, `Vegetable`, `Rice & Grain`, `Fish`, `Honey & Dairy`, `Spice`), `image`, `season`, `description`, `isActive`, `createdAt`. Indexed on `isActive` + `category`. |
 | `batches` | Backend `BatchModel` | Harvest offerings: crop reference plus snapshots (`cropName`, `category`), `title`, `description`, `image`, `district`, `harvestDate`, `totalKg`, `availableKg`, `pricePerKg`, `minOrderKg`, `deliveryCharge`, `operatorName`, `operatorEmail`, `farmName`, `status` (`open`, `dispatched`, `delivered`, `cancelled`), `createdAt`. Indexed for status/date, crop, operator, category/status, and district/status queries. |
 | `orders` | Backend `OrderModel` | Buyer pre-orders: batch and snapshot fields, buyer name/email/phone, delivery address/district, `quantityKg`, `pricePerKg`, `deliveryCharge`, `totalAmount`, `status` (`pending`, `confirmed`, `dispatched`, `delivered`, `failed`, `cancelled`), `paymentStatus` (`unpaid`, `paid`, `refund_pending`), unique `tranId`, `createdAt`. |
 | `payments` | Backend `PaymentModel` | Payment audit records: `orderId`, `batchId`, `tranId`, optional `valId`, `amount`, `currency`, `status` (`VALID`, `FAILED`, `CANCELLED`), optional `cardType`, buyer/operator emails, crop name, `createdAt`. |
@@ -170,7 +190,7 @@ There is **no AI conversation collection**; the Harvest Assistant is stateless o
 
 ### Administrator Provisioning
 
-Public sign-up in the frontend only creates `user` or `operator` accounts. There is no backend endpoint or seed script for creating administrators. After creating a user account, set `role` to `"admin"` directly in the shared MongoDB `user` collection using MongoDB Atlas/Compass or an administrative database process.
+Public sign-up in the frontend only creates `user` or `operator` accounts. There is no backend endpoint for creating administrators. The seed script (`npm run seed`) creates a demo administrator (`admin@krishihaat.com` / `Admin@1234`, overridable with `SEED_ADMIN_EMAIL` / `SEED_ADMIN_PASSWORD`). For a non-seeded deployment, create a user account and set `role` to `"admin"` directly in the shared MongoDB `user` collection using MongoDB Atlas/Compass or an administrative database process.
 
 ---
 
@@ -195,21 +215,23 @@ Public sign-up in the frontend only creates `user` or `operator` accounts. There
   - Required claims: `sub` and `exp`
   - Subject must be a valid MongoDB ObjectId string.
 
-`authenticate` middleware (`src/middleware/authenticate.ts`):
+`verifyToken` middleware (`src/middleware/authenticate.ts`; exported as both `verifyToken` and `authenticate`, which reference the same function):
 
 1. Reads `Authorization: Bearer <token>`.
 2. Verifies the token and extracts `sub`.
 3. Validates `sub` as a 24-character ObjectId.
-4. Reloads the user from the `user` collection, selecting only `_id`, `role`, and `isVerified`.
-5. Attaches `{ userId, role, isVerified }` to `req.auth`.
+4. Reloads the user from the `user` collection, selecting only `_id`, `email`, `role`, and `isVerified`.
+5. Attaches `{ userId, email, role, isVerified }` to `req.auth` and `{ id, email, role, isVerified }` to `req.user`.
 6. Returns a generic `401` for missing/invalid/expired tokens or missing users.
 
-Because role and verification state are loaded from MongoDB on every protected request, changes made by an administrator take effect without waiting for the JWT to expire.
+Because email, role, and verification state are loaded from MongoDB on every protected request, changes made by an administrator take effect without waiting for the JWT to expire.
 
 ### Authorization Middleware
 
-- `requireRole(...roles)`: requires `req.auth` and an allowed database role; otherwise returns `401` or `403`.
-- `requireVerifiedOperator()`: requires `role === "operator"` **and** `isVerified === true`; otherwise returns `401`/`403`.
+- `verifyUser`: requires a valid authenticated user with `role === "user"` (buyer); otherwise returns `401` or `403`.
+- `verifyOperator`: requires `role === "operator"` **and** `isVerified === true`; otherwise returns `401`/`403`.
+- `verifyAdmin`: requires `role === "admin"`; otherwise returns `401` or `403`.
+- `requireRole(...roles)` and `requireVerifiedOperator()` are the underlying factories used to build the named middleware above. All role middleware reads the fresh role and verification state attached to `req.user` by `verifyToken` (falling back to `req.auth` for direct middleware tests), never trusting role claims from the token itself.
 - `resolveVerifiedOperator(req)`: used by operator and batch services to re-check the operator in MongoDB and derive the authoritative operator email, name, and farm name. Batch ownership is checked by comparing the batch's `operatorEmail` with the authenticated operator's database email.
 
 ---
@@ -222,7 +244,7 @@ Because role and verification state are loaded from MongoDB on every protected r
 | **Buyer** (`role: "user"`) | Frontend sign-up or admin-assigned role | `POST /api/orders`; `GET /api/orders/my`; `GET /api/orders/:id` for own orders; `GET /api/payments/my`; `POST /api/ai/assistant` | Crop/batch mutations, operator/admin dashboards, other buyers' orders |
 | **Operator, unverified** (`role: "operator"`, `isVerified: false`) | Frontend operator sign-up | Public routes only; backend operator/batch-management APIs reject the account | `GET /api/operator/*`, `POST/PATCH/DELETE /api/batches*`, batch status and order routes |
 | **Verified operator** (`role: "operator"`, `isVerified: true`) | Administrator sets `isVerified: true` | `GET /api/operator/stats`; `GET /api/operator/batches`; create/update/delete own open batches; update own batch status; view own batch orders | Buyer ordering/AI, crop mutations, admin routes, other operators' batches |
-| **Administrator** (`role: "admin"`) | Role assigned manually in MongoDB | `POST/PATCH/DELETE /api/crops*`; `GET /api/admin/*`; verify/unverify operators; read all batches and all payment records | Buyer ordering/AI, operator batch mutation routes |
+| **Administrator** (`role: "admin"`) | Seeded by `npm run seed` or role assigned manually in MongoDB | `POST/PATCH/DELETE /api/crops*`; `GET /api/admin/*`; verify/unverify operators; read all batches and all payment records | Buyer ordering/AI, operator batch mutation routes |
 
 Ownership is enforced in services, not just in controllers:
 
@@ -239,6 +261,7 @@ Ownership is enforced in services, not just in controllers:
 - **Success envelope:** `{ "success": true, "message": "...", "data": ... }` (except `GET /api/health` and redirecting payment callbacks).
 - **Error envelope:** `{ "success": false, "message": "..." }`; AI errors also include a `code`.
 - **Authentication header:** `Authorization: Bearer <Better Auth JWT>` on protected routes.
+- **Middleware chain:** buyer routes use `verifyToken` + `verifyUser`; operator and batch-management routes use `verifyToken` + `verifyOperator`; admin routes use `verifyToken` + `verifyAdmin`. Public routes use no authentication middleware.
 
 ### Health
 
@@ -258,7 +281,7 @@ Ownership is enforced in services, not just in controllers:
 | --- | --- | --- | --- |
 | `GET` | `/api/crops` | Public | List crops sorted by name. Optional query filters: `isActive=true|false`, `category=<string>`. |
 | `GET` | `/api/crops/:id` | Public | Get one crop by ObjectId. |
-| `POST` | `/api/crops` | Admin | Create a crop. Fields include `name`, `slug`, `category`, `varieties`, `originDistricts`, `seasons`, `image`, `description`, `isActive`. |
+| `POST` | `/api/crops` | Admin | Create a crop. Fields: `name`, `category`, `image`, `season`, `description`, `isActive`. |
 | `PATCH` | `/api/crops/:id` | Admin | Update mutable crop fields. |
 | `DELETE` | `/api/crops/:id` | Admin | Delete a crop. Returns `409` if any batch references the crop. |
 
@@ -324,7 +347,7 @@ For frontend developers, this means:
 - Send `Authorization: Bearer <JWT>` on every protected API call.
 - Do not rely on frontend guards for security; the backend re-checks role and verification from MongoDB.
 - Ensure the frontend's Better Auth `BETTER_AUTH_URL` is publicly reachable by the backend so JWKS verification can succeed.
-- Administrators must promote accounts manually in MongoDB before those accounts can access admin routes.
+- Administrators must be seeded (`npm run seed`) or promoted manually in MongoDB before those accounts can access admin routes.
 
 ---
 
@@ -387,7 +410,7 @@ SSLCommerz integration is implemented in `src/modules/payment/sslcommerz.ts` and
 
 The AI module lives in `src/modules/ai/`:
 
-- `ai.route.ts` mounts `POST /api/ai/assistant` behind `authenticate` and `requireRole("user")` (buyer accounts only).
+- `ai.route.ts` mounts `POST /api/ai/assistant` behind `verifyToken` and `verifyUser` (buyer accounts only).
 - `ai.controller.ts` enforces buyer-only access, validates input, applies rate limiting, and returns normalized errors without exposing provider details.
 - `ai.service.ts` validates input, loads context, builds the prompt, and calls Gemini through the official `@google/genai` SDK (`GoogleGenAI`).
 - `ai.prompt.ts` defines the scoped system instruction and injects live batch data.
@@ -438,17 +461,22 @@ Backend variables belong in `.env` for local development or in the hosting platf
 | `SSLCOMMERZ_CANCEL_URL` | Required at startup | — | Public URL of `POST /api/payments/cancel`. Same validation as above. |
 | `GEMINI_API_KEY` | Optional until AI is used | Read lazily | Google Gemini API key for the Harvest Assistant. Missing value returns a safe `503` for assistant requests. Never expose to the browser. |
 | `GEMINI_MODEL` | Optional | `gemini-3.5-flash-lite` | Optional Gemini model ID. Must be 200 characters or fewer without whitespace. Invalid values return a configuration error. |
+| `SEED_ADMIN_EMAIL`, `SEED_ADMIN_PASSWORD` | Optional | `admin@krishihaat.com` / `Admin@1234` | Read only by `npm run seed` to override the seeded administrator credentials. |
+| `SEED_OPERATOR_EMAIL`, `SEED_OPERATOR_PASSWORD` | Optional | `operator@krishihaat.com` / `Operator@1234` | Read only by `npm run seed` to override the first verified operator account. |
+| `SEED_OPERATOR2_EMAIL` … `SEED_OPERATOR5_EMAIL` and matching `*_PASSWORD` | Optional | `operator2@krishihaat.com` … `operator5@krishihaat.com` / `Operator@1234` | Read only by `npm run seed` to override the other verified operators (`operator2`–`operator4`) and the pending-verification operator (`operator5`). |
+| `SEED_USER_EMAIL`, `SEED_USER_PASSWORD` | Optional | `buyer@krishihaat.com` / `Buyer@1234` | Read only by `npm run seed` to override the first buyer account. |
+| `SEED_USER2_EMAIL`, `SEED_USER2_PASSWORD` | Optional | `buyer2@krishihaat.com` / `Buyer@1234` | Read only by `npm run seed` to override the second buyer account. |
 
-### Variables Present in `.env.example` but Not Read by Backend Code
+### Variables Present in `.env.example` but Not Read by Backend Runtime Code
 
-The current `.env.example` also lists the following placeholders for consistency with the overall KrishiHaat setup. They are **not used by the backend runtime**:
+The current `.env.example` also lists the following placeholders for consistency with the overall KrishiHaat setup. They are **not used by the backend runtime server**:
 
 | Variable | Actual use |
 | --- | --- |
 | `SERVER_URL` | Unused in current backend code. |
 | `BETTER_AUTH_SECRET` | Required by the frontend Better Auth service; not read by the backend, which verifies JWTs via JWKS. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Optional frontend Google OAuth configuration; not read by the backend. |
-| `SEED_ADMIN_EMAIL`, `SEED_ADMIN_PASSWORD`, `SEED_OPERATOR_EMAIL`, `SEED_OPERATOR_PASSWORD`, `SEED_USER_EMAIL`, `SEED_USER_PASSWORD` | Reserved for a future seeding script; no seed script exists and these variables are not read by current code. |
+| `SEED_*` variables | Read only by the `npm run seed` script (`src/scripts/seed.ts`), not by the Express server runtime. |
 
 Example minimal local placeholders (`.env.example` contains empty secret placeholders):
 
@@ -529,9 +557,19 @@ Then configure and start the frontend from the [Krishihaat-Client](https://githu
 
 ### First-Time Data Setup
 
-1. Create a user through the frontend sign-up flow.
+The fastest way to populate the shared database is the seed script:
+
+```bash
+npm run seed
+```
+
+This creates the demo accounts, 9 crops, 12 batches across all lifecycle states, paid orders, and `VALID` payments described in [Demo Accounts and Seed Data](#demo-accounts-and-seed-data). It is idempotent and can be re-run safely. Then start the frontend and log in at `/login` with `admin@krishihaat.com` / `Admin@1234` (or the seeded operator/buyer accounts).
+
+To set up data manually instead:
+
+1. Create a user through the frontend registration flow (`/register`).
 2. Promote that user to administrator by setting `role: "admin"` in the shared MongoDB `user` collection.
-3. Sign in as admin and create crops through `POST /api/crops` or the admin frontend.
+3. Log in as admin and create crops through `POST /api/crops` or the admin frontend.
 4. Have operators register through the frontend, then verify them with `PATCH /api/admin/users/:id/verify` or the admin dashboard.
 5. Verified operators create batches; buyers can then order and pay.
 
@@ -544,6 +582,7 @@ From `package.json`:
 | Command | Description |
 | --- | --- |
 | `npm run dev` | Start the development server with `tsx watch src/server.ts`. |
+| `npm run seed` | Run `tsx src/scripts/seed.ts` to upsert demo accounts, crops, batches, orders, and payments into the database configured by `MONGODB_URL`. |
 | `npm run build` | Compile TypeScript to JavaScript in `dist/` with `tsc`. |
 | `npm start` | Run the compiled server with `node dist/server.js` (run `npm run build` first). |
 | `npm run typecheck` | Run `tsc --noEmit` without emitting files. |
@@ -617,9 +656,9 @@ Operational security notes:
   - Backend → Gemini API (if AI is enabled)
   - Browser/frontend → backend API (`NEXT_PUBLIC_API_URL`)
   - SSLCommerz sandbox checkout flow → deployed backend callback URLs
-- **Submission data**: promote a real deployment admin account in the shared `user` collection and create/verify the operator and buyer accounts needed for testing. Fill the live frontend/API URLs and demo credentials in the README placeholders only after deployment; do not invent URLs or commit credentials.
+- **Submission data**: run `npm run seed` against the deployed shared database (with `MONGODB_URL` pointing to production) or create and verify the accounts manually, then confirm the demo admin/operator/buyer logins work on the live site. Replace the placeholder live frontend/API URLs in both READMEs with the real deployed URLs before submission; do not invent URLs or commit secrets.
 - **Database**: use MongoDB Atlas or a replica set for transactions; configure backups, monitoring, and least-privilege database users.
-- **First admin**: promote an account in the shared `user` collection after deployment; no admin seed script exists.
+- **First admin**: run `npm run seed` against the deployed database (override `SEED_ADMIN_EMAIL` / `SEED_ADMIN_PASSWORD` for production) or promote an account in the shared `user` collection after deployment.
 - **Scaling**: the Harvest Assistant rate limit is stored in memory per process. With multiple backend instances, requests can exceed the per-process limit; use sticky sessions or replace it with a shared store if strict global limits are required.
 - **Health check**: expose/use `GET /api/health` for load balancer or platform health checks.
 - **Graceful shutdown**: the server handles `SIGINT` and `SIGTERM` by closing the HTTP server and disconnecting Mongoose; ensure the hosting platform sends termination signals and allows enough drain time.
@@ -629,7 +668,7 @@ Operational security notes:
 
 ## Current Limitations and Planned Improvements
 
-- **No seed script or sample data**: crops, batches, and demo accounts must be created manually; the `SEED_*` variables are placeholders only.
+- **Seed script is manual**: `npm run seed` populates demo data on demand and is never run automatically at startup; production deployments should override the default demo passwords with `SEED_*` variables or change them after seeding.
 - **No automatic refund execution**: cancelled batches and stock-unavailable payments are marked `refund_pending`; an SSLCommerz refund API workflow is not implemented.
 - **No payment IPN/webhook signature endpoint beyond browser callbacks**: current callbacks are validated through gateway APIs, and automated refunds/reconciliation jobs are not present.
 - **No email/notification service**, password reset, or user account management endpoints in this backend.

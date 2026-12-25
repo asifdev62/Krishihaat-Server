@@ -1,6 +1,6 @@
 import { Router } from "express";
-import { authenticate } from "../../middleware/authenticate.js";
-import { requireVerifiedOperator } from "../../middleware/authorize.js";
+import { verifyToken } from "../../middleware/authenticate.js";
+import { verifyOperator } from "../../middleware/authorize.js";
 import {
   getOperatorBatches,
   getOperatorStats,
@@ -8,15 +8,5 @@ import {
 
 export const operatorRouter = Router();
 
-operatorRouter.get(
-  "/stats",
-  authenticate,
-  requireVerifiedOperator(),
-  getOperatorStats
-);
-operatorRouter.get(
-  "/batches",
-  authenticate,
-  requireVerifiedOperator(),
-  getOperatorBatches
-);
+operatorRouter.get("/stats", verifyToken, verifyOperator, getOperatorStats);
+operatorRouter.get("/batches", verifyToken, verifyOperator, getOperatorBatches);
