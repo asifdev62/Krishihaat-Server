@@ -50,8 +50,8 @@ The server provides the trusted business logic and data layer for KrishiHaat:
 This repository includes an idempotent seed script at `src/scripts/seed.ts`, run with `npm run seed`. It connects to the shared `MONGODB_URL` database and creates or refreshes demo data so the live site looks complete and every flow can be tested quickly:
 
 - **Accounts**: 1 admin, 4 verified operators, 1 pending-verification operator, and 2 buyers. Credential `account` records are written with Better Auth-compatible scrypt password hashes, so the accounts can log in through the frontend immediately.
-- **Crops**: 9 active crops across Fruit, Vegetable, Rice & Grain, Fish, Honey & Dairy, and Spice.
-- **Batches**: 12 demo batches covering open in-stock batches, one sold-out open batch, one dispatched batch, one delivered batch, and one cancelled batch.
+- **Crops**: 40 active crops across Fruit, Vegetable, Rice & Grain, Fish, Honey & Dairy, and Spice — including Padma Hilsa, green chilli, brinjal, wheat, corn/maize, tomato, onion, garlic, cauliflower, cabbage, carrot, spinach, papaya, guava, banana, pineapple, watermelon, lemon, jackfruit, Amrapali mango, rui, katla, prawn, milk, ghee, eggs, jaggery, red chilli, cumin, panch phoron, chickpea, masoor dal, mung dal, and mustard oil.
+- **Batches**: 47 demo batches covering open in-stock batches for every crop, multiple hilsa/chilli/wheat/corn harvests, one sold-out open batch, one dispatched batch, one delivered batch, and one cancelled batch.
 - **Orders and payments**: paid orders in confirmed, dispatched, and delivered states with matching `VALID` payment records, so buyer, operator, and admin dashboards and charts have real data.
 
 | Role | Email | Password |
@@ -563,7 +563,7 @@ The fastest way to populate the shared database is the seed script:
 npm run seed
 ```
 
-This creates the demo accounts, 9 crops, 12 batches across all lifecycle states, paid orders, and `VALID` payments described in [Demo Accounts and Seed Data](#demo-accounts-and-seed-data). It is idempotent and can be re-run safely. Then start the frontend and log in at `/login` with `admin@krishihaat.com` / `Admin@1234` (or the seeded operator/buyer accounts).
+This creates the demo accounts, 40 crops, 47 demo batches across all lifecycle states, paid orders, and `VALID` payments described in [Demo Accounts and Seed Data](#demo-accounts-and-seed-data). It is idempotent and can be re-run safely. Then start the frontend and log in at `/login` with `admin@krishihaat.com` / `Admin@1234` (or the seeded operator/buyer accounts).
 
 To set up data manually instead:
 
