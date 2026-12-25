@@ -103,7 +103,7 @@ krishihaat-server/
 │   │   └── index.ts                 # Mounts all /api module routers
 │   ├── types/
 │   │   ├── auth.ts                  # Authenticated user types
-│   │   └── express.d.ts             # Express Request.auth type augmentation
+│   │   └── express.ts               # Request.auth getter/setter helpers
 │   └── modules/
 │       ├── admin/                   # Admin overview stats and all-batch listing
 │       ├── ai/                      # Harvest Assistant route, controller, prompt, service, rate limit

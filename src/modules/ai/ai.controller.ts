@@ -1,5 +1,6 @@
 import type { Request, RequestHandler, Response } from "express";
 import { consumeAiRequest } from "./ai.rate-limit.js";
+import { getRequestAuth } from "../../types/express.js";
 import {
   AiServiceError,
   generateAssistantReply,
@@ -65,7 +66,7 @@ export function createAssistantHandler(
 
   return async (req: Request, res: Response): Promise<void> => {
     try {
-      const auth = req.auth;
+      const auth = getRequestAuth(req);
 
       if (!auth) {
         throw new AiHttpError(

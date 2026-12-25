@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from "express";
 import { env } from "../../config/env.js";
+import { getRequestAuth } from "../../types/express.js";
 import type { PaymentStatus } from "./payment.model.js";
 import { isValidStoredTransactionId } from "./transaction-id.js";
 import {
@@ -242,7 +243,7 @@ export async function handleGetMyPayments(
   next: NextFunction
 ): Promise<void> {
   try {
-    const auth = req.auth;
+    const auth = getRequestAuth(req);
 
     if (!auth) {
       throw new PaymentHttpError(401, "Authentication is required.");

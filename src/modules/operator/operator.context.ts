@@ -1,6 +1,7 @@
 import type { Request } from "express";
 import { Types } from "mongoose";
 import { UserModel } from "../user/user.model.js";
+import { getRequestAuth } from "../../types/express.js";
 
 const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
 
@@ -42,7 +43,7 @@ function getNonEmptyString(value: unknown): string | undefined {
 export async function resolveVerifiedOperator(
   req: Request
 ): Promise<VerifiedOperatorIdentity> {
-  const auth = req.auth;
+  const auth = getRequestAuth(req);
 
   if (!auth) {
     throw new OperatorContextError(401, "Authentication is required.");

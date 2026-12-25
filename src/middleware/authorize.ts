@@ -1,5 +1,6 @@
 import type { RequestHandler, Response } from "express";
 import type { UserRole } from "../modules/user/user.model.js";
+import { getRequestAuth } from "../types/express.js";
 
 function sendUnauthorized(res: Response): void {
   res.status(401).json({
@@ -21,7 +22,7 @@ export function requireRole(
   const allowedRoleSet = new Set<UserRole>(allowedRoles);
 
   return (req, res, next) => {
-    const auth = req.auth;
+    const auth = getRequestAuth(req);
 
     if (!auth) {
       sendUnauthorized(res);
@@ -39,7 +40,7 @@ export function requireRole(
 
 export function requireVerifiedOperator(): RequestHandler {
   return (req, res, next) => {
-    const auth = req.auth;
+    const auth = getRequestAuth(req);
 
     if (!auth) {
       sendUnauthorized(res);

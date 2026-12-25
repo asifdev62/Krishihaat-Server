@@ -8,6 +8,7 @@ import {
   type ListUsersFilters,
   type UserServiceErrorCode,
 } from "./user.service.js";
+import { getRequestAuth } from "../../types/express.js";
 
 const USER_ERROR_STATUS: Record<UserServiceErrorCode, number> = {
   USER_INVALID_ID: 400,
@@ -168,13 +169,15 @@ export async function verifyOperator(
   next: NextFunction
 ): Promise<void> {
   try {
-    if (!req.auth) {
+    const auth = getRequestAuth(req);
+
+    if (!auth) {
       throw new UserHttpError(401, "Authentication is required.");
     }
 
     const userId = getUserIdParam(req);
     const isVerified = parseVerificationBody(req.body);
-    const user = await verifyOperatorById(userId, isVerified, req.auth.userId);
+    const user = await verifyOperatorById(userId, isVerified, auth.userId);
 
     res.status(200).json({
       success: true,

@@ -2,6 +2,7 @@ import type { NextFunction, Request, Response } from "express";
 import { Types } from "mongoose";
 import { verifyAccessToken } from "../config/auth.js";
 import { findAuthenticatedUserById } from "../modules/user/user.service.js";
+import { setRequestAuth } from "../types/express.js";
 
 const OBJECT_ID_PATTERN = /^[0-9a-fA-F]{24}$/;
 
@@ -55,7 +56,7 @@ export async function authenticate(
       return;
     }
 
-    req.auth = user;
+    setRequestAuth(req, user);
     next();
   } catch (error) {
     next(error);

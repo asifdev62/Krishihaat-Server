@@ -8,6 +8,7 @@ import {
   type GetMyOrdersFilters,
   type OrderServiceErrorCode,
 } from "./order.service.js";
+import { getRequestAuth } from "../../types/express.js";
 
 const ORDER_ERROR_STATUS: Record<OrderServiceErrorCode, number> = {
   BATCH_INVALID_ID: 400,
@@ -157,7 +158,7 @@ export async function createOrder(
   next: NextFunction
 ): Promise<void> {
   try {
-    const auth = req.auth;
+    const auth = getRequestAuth(req);
 
     if (!auth) {
       throw new OrderHttpError(401, "Authentication is required.");
@@ -188,7 +189,7 @@ export async function getMyOrders(
   next: NextFunction
 ): Promise<void> {
   try {
-    const auth = req.auth;
+    const auth = getRequestAuth(req);
 
     if (!auth) {
       throw new OrderHttpError(401, "Authentication is required.");
@@ -214,7 +215,7 @@ export async function getOrderById(
   next: NextFunction
 ): Promise<void> {
   try {
-    const auth = req.auth;
+    const auth = getRequestAuth(req);
 
     if (!auth) {
       throw new OrderHttpError(401, "Authentication is required.");
