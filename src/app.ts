@@ -1,10 +1,19 @@
 import cors, { type CorsOptions } from "cors";
-import express, { type Express, type RequestHandler } from "express";
-import { env } from "./config/env.js";
+import express, {
+  type Express,
+  type RequestHandler,
+} from "express";
+import { connectDatabase } from "./config/database.js";
+import { env, validateEnvironment } from "./config/env.js";
+import { redactSensitiveValues } from "./config/redact.js";
 import { errorHandler, notFoundHandler } from "./middleware/error-handler.js";
 import { apiRouter } from "./routes/index.js";
 
 type CorsError = Error & { status?: number };
+
+export interface CreateAppOptions {
+  prepareApiRequest?: RequestHandler;
+}
 
 const PAYMENT_CALLBACK_PATHS = new Set([
   "/api/payments/success",
@@ -53,7 +62,7 @@ function createCorsMiddleware(): RequestHandler {
   };
 }
 
-export function createApp(): Express {
+export function createApp(options: CreateAppOptions = {}): Express {
   const app = express();
 
   app.disable("x-powered-by");
@@ -68,6 +77,10 @@ export function createApp(): Express {
     });
   });
 
+  if (options.prepareApiRequest) {
+    app.use("/api", options.prepareApiRequest);
+  }
+
   app.use("/api", apiRouter);
 
   app.use(notFoundHandler);
@@ -75,3 +88,43 @@ export function createApp(): Express {
 
   return app;
 }
+
+let serverlessInitialization: Promise<void> | null = null;
+
+function initializeServerlessRuntime(): Promise<void> {
+  if (!serverlessInitialization) {
+    serverlessInitialization = (async () => {
+      try {
+        validateEnvironment();
+        await connectDatabase();
+      } catch (error) {
+        serverlessInitialization = null;
+        console.error("KrishiHaat server initialization failed.");
+
+        if (error instanceof Error) {
+          console.error(
+            redactSensitiveValues(`${error.name}: ${error.message}`)
+          );
+        }
+
+        throw error;
+      }
+    })();
+  }
+
+  return serverlessInitialization;
+}
+
+// Vercel's Express preset wraps the default export of src/app.ts as a
+// serverless function. Validate configuration and connect to MongoDB lazily
+// on the first API request so cold starts share one cached connection.
+const serverlessApp = createApp({
+  prepareApiRequest: (_req, _res, next) => {
+    initializeServerlessRuntime().then(
+      () => next(),
+      (error: unknown) => next(error)
+    );
+  },
+});
+
+export default serverlessApp;
