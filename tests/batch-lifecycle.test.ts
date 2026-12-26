@@ -311,6 +311,9 @@ function installMocks(): void {
       let projection: Record<string, unknown> | undefined;
       let sortSpec: Record<string, 1 | -1> | undefined;
       const chain = {
+        session() {
+          return chain;
+        },
         select(selected: Record<string, unknown>) {
           projection = selected;
           return chain;
@@ -324,8 +327,9 @@ function installMocks(): void {
           const matched = Array.from(state.orders.values())
             .filter(
               (order) =>
-                filter.batchId === undefined ||
-                String(order.batchId) === String(filter.batchId)
+                (filter.batchId === undefined ||
+                  String(order.batchId) === String(filter.batchId)) &&
+                (filter.status === undefined || order.status === filter.status)
             )
             .map((order) => {
               if (!projection) {
@@ -425,6 +429,7 @@ function installMocks(): void {
           const state = getActiveState(options.session);
           let modifiedCount = 0;
           const set = update.$set as Record<string, unknown> | undefined;
+          const push = update.$push as Record<string, unknown> | undefined;
 
           for (const order of state.orders.values()) {
             if (String(order.batchId) !== String(filter.batchId)) {
@@ -441,6 +446,15 @@ function installMocks(): void {
             if (set) {
               Object.assign(order, set);
               modifiedCount += 1;
+            }
+
+            if (push) {
+              for (const [key, value] of Object.entries(push)) {
+                const current = (order as Record<string, unknown>)[key];
+                (order as Record<string, unknown>)[key] = Array.isArray(current)
+                  ? [...current, value]
+                  : [value];
+              }
             }
           }
 
@@ -780,9 +794,27 @@ test("open -> dispatched updates the batch and cascades confirmed orders to disp
     batchId: batch._id,
     status: "confirmed",
   });
-  assert.deepEqual(updateManyCalls[0].update, {
-    $set: { status: "dispatched" },
+  assert.deepEqual(updateManyCalls[0].update.$set, {
+    status: "dispatched",
   });
+  assert.deepEqual(updateManyCalls[0].update.$push, {
+    statusHistory: {
+      status: "dispatched",
+      changedAt: (updateManyCalls[0].update.$push as { statusHistory: { changedAt: unknown } }).statusHistory.changedAt,
+      note: "Order dispatched by operator.",
+    },
+  });
+  assert.ok(
+    (updateManyCalls[0].update.$push as { statusHistory: { changedAt: unknown } }).statusHistory.changedAt instanceof Date
+  );
+  assert.equal(
+    (committedState.orders.get(
+      Array.from(committedState.orders.values()).find(
+        (order) => order.status === "dispatched"
+      )!._id.toString()
+    )?.statusHistory as unknown[])?.length,
+    1
+  );
   assert.equal(sessions.length, 1);
   assert.equal(sessions[0].ended, true);
 });
@@ -831,9 +863,15 @@ test("open -> cancelled cancels confirmed orders and marks their paymentStatus r
     batchId: batch._id,
     status: "confirmed",
   });
-  assert.deepEqual(updateManyCalls[0].update, {
-    $set: { status: "cancelled", paymentStatus: "refund_pending" },
+  assert.deepEqual(updateManyCalls[0].update.$set, {
+    status: "cancelled",
+    paymentStatus: "refund_pending",
   });
+  assert.equal(
+    (updateManyCalls[0].update.$push as { statusHistory: { status: string } })
+      .statusHistory.status,
+    "cancelled"
+  );
 });
 
 test("dispatched -> delivered updates the batch and dispatched orders to delivered", async () => {
@@ -874,9 +912,14 @@ test("dispatched -> delivered updates the batch and dispatched orders to deliver
     batchId: batch._id,
     status: "dispatched",
   });
-  assert.deepEqual(updateManyCalls[0].update, {
-    $set: { status: "delivered" },
+  assert.deepEqual(updateManyCalls[0].update.$set, {
+    status: "delivered",
   });
+  assert.equal(
+    (updateManyCalls[0].update.$push as { statusHistory: { status: string } })
+      .statusHistory.status,
+    "delivered"
+  );
 });
 
 test("invalid batch status transitions are rejected with 409 and leave data unchanged", async () => {

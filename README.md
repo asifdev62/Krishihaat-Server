@@ -290,7 +290,8 @@ Ownership is enforced in services, not just in controllers:
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
 | `GET` | `/api/batches` | Public | Lists **open** batches (including sold-out open batches). Query: `search` (title/crop name), `category`, `district`, `available=true|false`, `sort=price-asc|price-desc|harvest-soon`, `page` (default `1`), `limit` (default `9`). Returns `{ batches, total, page, totalPages, limit }`. Invalid filters return `400`. |
-| `GET` | `/api/batches/:id` | Public | Get one batch by ObjectId regardless of status. |
+| `GET` | `/api/batches/calendar` | Public | Harvest calendar for open batches. Optional query `month=YYYY-MM` (between `2000-01` and `2100-12`, defaults to the current UTC month). Returns the month key plus batches decorated with `averageRating` and `totalReviews`. |
+| `GET` | `/api/batches/:id` | Public | Get one batch by ObjectId regardless of status, decorated with `averageRating` and `totalReviews`. |
 | `POST` | `/api/batches` | Verified operator | Create a batch. Body: `cropId`, `title`, `description`, `image`, `district`, `harvestDate`, `totalKg`, `pricePerKg`, `minOrderKg`, `deliveryCharge`. Crop must exist and be active. Operator name/email/farm name, `cropName`, `category`, `status: "open"`, and `availableKg` are derived server-side. |
 | `PATCH` | `/api/batches/:id` | Verified operator, owner | Update an open batch. Mutable fields: `title`, `description`, `image`, `district`, `harvestDate`, `totalKg`, `pricePerKg`, `minOrderKg`, `deliveryCharge`. `totalKg` cannot be less than the quantity already sold; `availableKg` is recalculated from sold quantity. Non-open batches return `409`. |
 | `DELETE` | `/api/batches/:id` | Verified operator, owner | Delete an open batch only if it has no confirmed orders. Executed in a transaction. |
@@ -310,7 +311,25 @@ Ownership is enforced in services, not just in controllers:
 | --- | --- | --- | --- |
 | `POST` | `/api/orders` | Buyer (`user`) | Body: `{ batchId, quantityKg, buyerPhone, deliveryAddress, deliveryDistrict }`. Validates open status, future harvest date, minimum order quantity, available stock, and SSLCommerz total limits. Computes `totalAmount = pricePerKg × quantityKg + deliveryCharge`, saves a `pending` / `unpaid` order with a generated `tranId`, initializes SSLCommerz, and returns `{ order, GatewayPageURL }`. Pending orders do not reserve stock. |
 | `GET` | `/api/orders/my` | Buyer (`user`) | List the authenticated buyer's orders sorted newest first. Optional query `status` must be one of `pending`, `confirmed`, `dispatched`, `delivered`, `failed`, `cancelled`. |
-| `GET` | `/api/orders/:id` | Buyer (`user`), owner | Get one order belonging to the authenticated buyer. Other users' orders return `404`. |
+| `GET` | `/api/orders/:id` | Buyer (`user`), owner | Get one order belonging to the authenticated buyer. Other users' orders return `404`. Orders include `statusHistory` entries (`status`, `changedAt`, optional `note`). |
+| `POST` | `/api/orders/:id/pay` | Buyer (`user`), owner | Re-initializes SSLCommerz checkout for the buyer's own unpaid `pending` or `failed` order, validates stock and harvest date, and returns `{ order, GatewayPageURL }`. |
+| `POST` | `/api/orders/:id/cancel` | Buyer (`user`), owner | Cancels the buyer's own unpaid `pending` order without deducting stock and records a `statusHistory` entry. |
+
+### Notifications
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/notifications` | Authenticated user | Returns `{ notifications, unreadCount }` for the authenticated user, newest first. |
+| `PATCH` | `/api/notifications/:id/read` | Authenticated user, owner | Marks one of the user's notifications as read. |
+| `POST` | `/api/notifications/read-all` | Authenticated user | Marks all of the user's unread notifications as read and returns `{ modifiedCount }`. |
+
+### Reviews
+
+| Method | Path | Access | Description |
+| --- | --- | --- | --- |
+| `GET` | `/api/reviews/batch/:batchId` | Public | Returns `{ reviews, summary: { averageRating, totalReviews } }` for a batch. |
+| `GET` | `/api/reviews/my` | Buyer (`user`) | Returns the authenticated buyer's own reviews. |
+| `POST` | `/api/reviews` | Buyer (`user`) | Body: `{ orderId, rating (1–5), comment? }`. Only the buyer's own delivered, paid order can be reviewed, once per order. |
 
 ### Payments
 
@@ -461,6 +480,8 @@ Backend variables belong in `.env` for local development or in the hosting platf
 | `SSLCOMMERZ_CANCEL_URL` | Required at startup | — | Public URL of `POST /api/payments/cancel`. Same validation as above. |
 | `GEMINI_API_KEY` | Optional until AI is used | Read lazily | Google Gemini API key for the Harvest Assistant. Missing value returns a safe `503` for assistant requests. Never expose to the browser. |
 | `GEMINI_MODEL` | Optional | `gemini-3.5-flash-lite` | Optional Gemini model ID. Must be 200 characters or fewer without whitespace. Invalid values return a configuration error. |
+| `RESEND_API_KEY` | Optional | — | Resend API key for best-effort notification emails. When unset, notifications remain in-app only. Never expose to the browser. |
+| `NOTIFICATION_FROM_EMAIL` | Optional | `KrishiHaat <onboarding@resend.dev>` | Sender address used for notification emails when Resend is configured. |
 | `SEED_ADMIN_EMAIL`, `SEED_ADMIN_PASSWORD` | Optional | `admin@krishihaat.com` / `Admin@1234` | Read only by `npm run seed` to override the seeded administrator credentials. |
 | `SEED_OPERATOR_EMAIL`, `SEED_OPERATOR_PASSWORD` | Optional | `operator@krishihaat.com` / `Operator@1234` | Read only by `npm run seed` to override the first verified operator account. |
 | `SEED_OPERATOR2_EMAIL` … `SEED_OPERATOR5_EMAIL` and matching `*_PASSWORD` | Optional | `operator2@krishihaat.com` … `operator5@krishihaat.com` / `Operator@1234` | Read only by `npm run seed` to override the other verified operators (`operator2`–`operator4`) and the pending-verification operator (`operator5`). |

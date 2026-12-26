@@ -7,6 +7,7 @@ import {
   getAllBatches,
   getBatchById,
   getBatchOrders,
+  getHarvestCalendar,
   updateBatch,
   updateBatchStatus,
 } from "./batch.controller.js";
@@ -14,6 +15,7 @@ import {
 export const batchRouter = Router();
 
 batchRouter.get("/", getAllBatches);
+batchRouter.get("/calendar", getHarvestCalendar);
 batchRouter.get("/:id/orders", verifyToken, verifyOperator, getBatchOrders);
 batchRouter.patch("/:id/status", verifyToken, verifyOperator, updateBatchStatus);
 batchRouter.get("/:id", getBatchById);

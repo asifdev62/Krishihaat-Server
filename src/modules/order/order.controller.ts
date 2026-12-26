@@ -1,9 +1,11 @@
 import type { NextFunction, Request, Response } from "express";
 import {
   OrderServiceError,
+  cancelOrder as cancelOrderService,
   createOrder as createOrderService,
   getMyOrders as getMyOrdersService,
   getOrderById as getOrderByIdService,
+  payOrder as payOrderService,
   type CreateOrderInput,
   type GetMyOrdersFilters,
   type OrderServiceErrorCode,
@@ -19,6 +21,8 @@ const ORDER_ERROR_STATUS: Record<OrderServiceErrorCode, number> = {
   USER_NOT_FOUND: 401,
   ORDER_INVALID_ID: 400,
   ORDER_NOT_FOUND: 404,
+  ORDER_NOT_CANCELLABLE: 409,
+  ORDER_NOT_PAYABLE: 409,
   ORDER_INSUFFICIENT_STOCK: 409,
   ORDER_DUPLICATE_TRAN_ID: 409,
   ORDER_VALIDATION_ERROR: 400,
@@ -230,6 +234,60 @@ export async function getOrderById(
     res.status(200).json({
       success: true,
       message: "Order retrieved successfully.",
+      data: order,
+    });
+  } catch (error) {
+    next(toHttpError(error));
+  }
+}
+
+export async function payOrder(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const auth = getRequestAuth(req);
+
+    if (!auth) {
+      throw new OrderHttpError(401, "Authentication is required.");
+    }
+
+    const { order, GatewayPageURL } = await payOrderService(
+      auth.userId,
+      getOrderIdParam(req)
+    );
+
+    res.status(200).json({
+      success: true,
+      message: "Payment initialized successfully.",
+      data: {
+        order,
+        GatewayPageURL,
+      },
+    });
+  } catch (error) {
+    next(toHttpError(error));
+  }
+}
+
+export async function cancelOrder(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const auth = getRequestAuth(req);
+
+    if (!auth) {
+      throw new OrderHttpError(401, "Authentication is required.");
+    }
+
+    const order = await cancelOrderService(auth.userId, getOrderIdParam(req));
+
+    res.status(200).json({
+      success: true,
+      message: "Order cancelled successfully.",
       data: order,
     });
   } catch (error) {

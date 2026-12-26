@@ -4,7 +4,12 @@ import {
   resolveVerifiedOperator,
 } from "../operator/operator.context.js";
 import {
+  getBatchRatingSummaries,
+  type ReviewRatingSummary,
+} from "../review/review.service.js";
+import {
   BATCH_STATUSES,
+  type BatchDocument,
   type BatchStatus,
 } from "./batch.model.js";
 import {
@@ -15,6 +20,7 @@ import {
   getAllBatches as getAllBatchesService,
   getBatchById as getBatchByIdService,
   getBatchOrders as getBatchOrdersService,
+  getHarvestCalendar as getHarvestCalendarService,
   updateBatch as updateBatchService,
   updateBatchStatus as updateBatchStatusService,
   type BatchServiceErrorCode,
@@ -325,6 +331,57 @@ export async function createBatch(
   }
 }
 
+type BatchWithRating = Record<string, unknown> & ReviewRatingSummary;
+
+function getBatchIdString(batch: unknown): string {
+  if (!isRecord(batch)) {
+    return "";
+  }
+
+  const id = batch._id;
+  if (typeof id === "string") {
+    return id;
+  }
+  if (id && typeof (id as { toString?: unknown }).toString === "function") {
+    return String(id);
+  }
+  return "";
+}
+
+function toPlainBatch(batch: unknown): Record<string, unknown> {
+  if (
+    isRecord(batch) &&
+    typeof (batch as { toObject?: unknown }).toObject === "function"
+  ) {
+    return (batch as { toObject: () => Record<string, unknown> }).toObject();
+  }
+
+  return isRecord(batch) ? { ...batch } : {};
+}
+
+function decorateBatchesWithRatings(
+  batches: unknown[],
+  summaries: Map<string, ReviewRatingSummary>
+): BatchWithRating[] {
+  return batches.map((batch) => {
+    const summary = summaries.get(getBatchIdString(batch));
+    return {
+      ...toPlainBatch(batch),
+      averageRating: summary?.averageRating ?? 0,
+      totalReviews: summary?.totalReviews ?? 0,
+    };
+  });
+}
+
+async function attachRatingsToBatches(
+  batches: BatchDocument[]
+): Promise<BatchWithRating[]> {
+  const summaries = await getBatchRatingSummaries(
+    batches.map((batch) => batch._id)
+  );
+  return decorateBatchesWithRatings(batches, summaries);
+}
+
 export async function getAllBatches(
   req: Request,
   res: Response,
@@ -344,11 +401,50 @@ export async function getAllBatches(
     };
 
     const result = await getAllBatchesService(filters);
+    const batches = await attachRatingsToBatches(result.batches);
 
     res.status(200).json({
       success: true,
       message: "Batches retrieved successfully.",
-      data: result,
+      data: {
+        ...result,
+        batches,
+      },
+    });
+  } catch (error) {
+    next(toHttpError(error));
+  }
+}
+
+export async function getHarvestCalendar(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const monthQuery = req.query.month;
+    let month: string | undefined;
+
+    if (monthQuery !== undefined) {
+      if (typeof monthQuery !== "string") {
+        throw new BatchHttpError(
+          400,
+          "Query parameter 'month' must be a single string."
+        );
+      }
+      month = monthQuery.trim();
+    }
+
+    const calendar = await getHarvestCalendarService(month);
+    const batches = await attachRatingsToBatches(calendar.batches);
+
+    res.status(200).json({
+      success: true,
+      message: "Harvest calendar retrieved successfully.",
+      data: {
+        ...calendar,
+        batches,
+      },
     });
   } catch (error) {
     next(toHttpError(error));
@@ -362,11 +458,13 @@ export async function getBatchById(
 ): Promise<void> {
   try {
     const batch = await getBatchByIdService(getBatchIdParam(req));
+    const summaries = await getBatchRatingSummaries([batch._id]);
+    const [decorated] = decorateBatchesWithRatings([batch], summaries);
 
     res.status(200).json({
       success: true,
       message: "Batch retrieved successfully.",
-      data: batch,
+      data: decorated,
     });
   } catch (error) {
     next(toHttpError(error));

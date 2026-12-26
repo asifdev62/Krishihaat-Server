@@ -10,7 +10,12 @@ import {
   type SSLCommerzInitResult,
 } from "../payment/sslcommerz.js";
 import { generateTransactionId } from "../payment/transaction-id.js";
+import { createNotification } from "../notification/notification.service.js";
 import { UserModel } from "../user/user.model.js";
+import {
+  appendOrderStatusHistory,
+  createStatusHistoryEntry,
+} from "./order-history.js";
 import {
   ORDER_STATUSES,
   OrderModel,
@@ -28,6 +33,8 @@ export type OrderServiceErrorCode =
   | "USER_NOT_FOUND"
   | "ORDER_INVALID_ID"
   | "ORDER_NOT_FOUND"
+  | "ORDER_NOT_CANCELLABLE"
+  | "ORDER_NOT_PAYABLE"
   | "ORDER_INSUFFICIENT_STOCK"
   | "ORDER_DUPLICATE_TRAN_ID"
   | "ORDER_VALIDATION_ERROR"
@@ -287,6 +294,114 @@ function assertBatchOrderable(
   }
 }
 
+function assertBatchPayable(
+  batch: BatchLookupRecord | null,
+  quantityKg: number
+): asserts batch is BatchLookupRecord {
+  if (!batch) {
+    throw new OrderServiceError("BATCH_NOT_FOUND", "Batch not found.");
+  }
+
+  if (batch.status !== "open") {
+    throw new OrderServiceError(
+      "BATCH_NOT_OPEN",
+      "Orders can only be paid for open batches."
+    );
+  }
+
+  if (
+    !(batch.harvestDate instanceof Date) ||
+    Number.isNaN(batch.harvestDate.getTime()) ||
+    batch.harvestDate.getTime() < Date.now()
+  ) {
+    throw new OrderServiceError(
+      "BATCH_HARVEST_PASSED",
+      "This batch's harvest date has passed and can no longer be paid for."
+    );
+  }
+
+  if (quantityKg > batch.availableKg) {
+    throw new OrderServiceError(
+      "ORDER_INSUFFICIENT_STOCK",
+      "Requested quantity exceeds available stock."
+    );
+  }
+}
+
+async function resolveBuyerEmail(
+  buyerUserId: Types.ObjectId
+): Promise<string> {
+  const buyer = await UserModel.findById(buyerUserId)
+    .select({ _id: 1, email: 1 })
+    .lean<BuyerLookupRecord | null>();
+
+  if (!buyer) {
+    throw new OrderServiceError(
+      "USER_NOT_FOUND",
+      "Authenticated user not found."
+    );
+  }
+
+  const buyerEmail = getNonEmptyString(buyer.email)?.toLowerCase();
+  if (!buyerEmail) {
+    throw new OrderServiceError(
+      "ORDER_VALIDATION_ERROR",
+      "Buyer account is missing a valid email address."
+    );
+  }
+
+  return buyerEmail;
+}
+
+async function initializePaymentForOrder(
+  order: OrderDocument
+): Promise<string> {
+  const successUrl = getNonEmptyString(env.sslcommerzSuccessUrl);
+  const failUrl = getNonEmptyString(env.sslcommerzFailUrl);
+  const cancelUrl = getNonEmptyString(env.sslcommerzCancelUrl);
+
+  if (!successUrl || !failUrl || !cancelUrl) {
+    throw new OrderServiceError(
+      "ORDER_PAYMENT_CONFIGURATION_ERROR",
+      "Payment callback URLs are not configured."
+    );
+  }
+
+  let payment: SSLCommerzInitResult;
+  try {
+    payment = await initiateSSLCommerzPayment({
+      total_amount: order.totalAmount,
+      currency: "BDT",
+      tran_id: order.tranId,
+      cus_name: order.buyerName,
+      cus_email: order.buyerEmail,
+      cus_phone: order.buyerPhone,
+      cus_add1: order.deliveryAddress,
+      success_url: successUrl,
+      fail_url: failUrl,
+      cancel_url: cancelUrl,
+    });
+  } catch (error) {
+    if (error instanceof SSLCommerzError) {
+      if (error.code === "SSLCOMMERZ_CONFIG_ERROR") {
+        throw new OrderServiceError(
+          "ORDER_PAYMENT_CONFIGURATION_ERROR",
+          "Payment service is not configured."
+        );
+      }
+
+      throw new OrderServiceError(
+        "ORDER_PAYMENT_INITIALIZATION_FAILED",
+        "Unable to initialize payment. Please try again."
+      );
+    }
+
+    throw error;
+  }
+
+  return payment.GatewayPageURL;
+}
+
 export async function createOrder(
   authenticatedUserId: Types.ObjectId | string,
   input: CreateOrderInput
@@ -414,57 +529,160 @@ export async function createOrder(
       status: "pending",
       paymentStatus: "unpaid",
       tranId: generateTransactionId(),
+      statusHistory: [
+        createStatusHistoryEntry(
+          "pending",
+          "Order placed. Awaiting payment."
+        ),
+      ],
     });
 
     await order.save();
 
-    const successUrl = getNonEmptyString(env.sslcommerzSuccessUrl);
-    const failUrl = getNonEmptyString(env.sslcommerzFailUrl);
-    const cancelUrl = getNonEmptyString(env.sslcommerzCancelUrl);
+    const GatewayPageURL = await initializePaymentForOrder(order);
 
-    if (!successUrl || !failUrl || !cancelUrl) {
-      throw new OrderServiceError(
-        "ORDER_PAYMENT_CONFIGURATION_ERROR",
-        "Payment callback URLs are not configured."
-      );
-    }
-
-    let payment: SSLCommerzInitResult;
-    try {
-      payment = await initiateSSLCommerzPayment({
-        total_amount: order.totalAmount,
-        currency: "BDT",
-        tran_id: order.tranId,
-        cus_name: order.buyerName,
-        cus_email: order.buyerEmail,
-        cus_phone: order.buyerPhone,
-        cus_add1: order.deliveryAddress,
-        success_url: successUrl,
-        fail_url: failUrl,
-        cancel_url: cancelUrl,
-      });
-    } catch (error) {
-      if (error instanceof SSLCommerzError) {
-        if (error.code === "SSLCOMMERZ_CONFIG_ERROR") {
-          throw new OrderServiceError(
-            "ORDER_PAYMENT_CONFIGURATION_ERROR",
-            "Payment service is not configured."
-          );
-        }
-
-        throw new OrderServiceError(
-          "ORDER_PAYMENT_INITIALIZATION_FAILED",
-          "Unable to initialize payment. Please try again."
-        );
-      }
-
-      throw error;
-    }
+    await createNotification({
+      userEmail: order.buyerEmail,
+      type: "order_placed",
+      title: "Order placed",
+      message: `Your order for ${order.quantityKg} kg of ${order.cropName} is waiting for payment.`,
+      orderId: order._id,
+      batchId: order.batchId,
+    });
 
     return {
       order,
-      GatewayPageURL: payment.GatewayPageURL,
+      GatewayPageURL,
     };
+  } catch (error) {
+    throw normalizeOrderError(error);
+  }
+}
+
+export async function payOrder(
+  authenticatedUserId: Types.ObjectId | string,
+  orderId: Types.ObjectId | string
+): Promise<CreateOrderResult> {
+  const buyerUserId = parseObjectId(
+    authenticatedUserId,
+    "USER_INVALID_ID",
+    "Invalid user ID."
+  );
+  const targetOrderId = parseObjectId(
+    orderId,
+    "ORDER_INVALID_ID",
+    "Invalid order ID."
+  );
+
+  try {
+    const buyerEmail = await resolveBuyerEmail(buyerUserId);
+    const order = await OrderModel.findOne({
+      _id: targetOrderId,
+      buyerEmail,
+    }).exec();
+
+    if (!order) {
+      throw new OrderServiceError("ORDER_NOT_FOUND", "Order not found.");
+    }
+
+    if (
+      (order.status !== "pending" && order.status !== "failed") ||
+      order.paymentStatus !== "unpaid"
+    ) {
+      throw new OrderServiceError(
+        "ORDER_NOT_PAYABLE",
+        "Only unpaid pending or failed orders can be paid."
+      );
+    }
+
+    const batch = await BatchModel.findById(order.batchId)
+      .select(BATCH_LOOKUP_SELECTION)
+      .lean<BatchLookupRecord | null>();
+
+    assertBatchPayable(batch, order.quantityKg);
+
+    order.tranId = generateTransactionId();
+    order.status = "pending";
+    appendOrderStatusHistory(
+      order,
+      "pending",
+      "Payment re-initiated by buyer."
+    );
+    await order.save();
+
+    const GatewayPageURL = await initializePaymentForOrder(order);
+
+    return {
+      order,
+      GatewayPageURL,
+    };
+  } catch (error) {
+    throw normalizeOrderError(error);
+  }
+}
+
+export async function cancelOrder(
+  authenticatedUserId: Types.ObjectId | string,
+  orderId: Types.ObjectId | string
+): Promise<OrderDocument> {
+  const buyerUserId = parseObjectId(
+    authenticatedUserId,
+    "USER_INVALID_ID",
+    "Invalid user ID."
+  );
+  const targetOrderId = parseObjectId(
+    orderId,
+    "ORDER_INVALID_ID",
+    "Invalid order ID."
+  );
+
+  try {
+    const buyerEmail = await resolveBuyerEmail(buyerUserId);
+    const updated = await OrderModel.findOneAndUpdate(
+      {
+        _id: targetOrderId,
+        buyerEmail,
+        status: "pending",
+        paymentStatus: "unpaid",
+      },
+      {
+        $set: { status: "cancelled" },
+        $push: {
+          statusHistory: createStatusHistoryEntry(
+            "cancelled",
+            "Order cancelled by buyer."
+          ),
+        },
+      },
+      { new: true }
+    ).exec();
+
+    if (!updated) {
+      const existing = await OrderModel.findOne({
+        _id: targetOrderId,
+        buyerEmail,
+      }).exec();
+
+      if (!existing) {
+        throw new OrderServiceError("ORDER_NOT_FOUND", "Order not found.");
+      }
+
+      throw new OrderServiceError(
+        "ORDER_NOT_CANCELLABLE",
+        "Only unpaid pending orders can be cancelled."
+      );
+    }
+
+    await createNotification({
+      userEmail: buyerEmail,
+      type: "order_cancelled",
+      title: "Order cancelled",
+      message: `Your order for ${updated.quantityKg} kg of ${updated.cropName} has been cancelled.`,
+      orderId: updated._id,
+      batchId: updated.batchId,
+    });
+
+    return updated;
   } catch (error) {
     throw normalizeOrderError(error);
   }

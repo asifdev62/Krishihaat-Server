@@ -1,6 +1,11 @@
 import mongoose, { Types, type QueryFilter } from "mongoose";
 import { CropModel } from "../crop/crop.model.js";
 import {
+  createNotifications,
+  type CreateNotificationInput,
+} from "../notification/notification.service.js";
+import { createStatusHistoryEntry } from "../order/order-history.js";
+import {
   OrderModel,
   type OrderStatus,
   type PaymentStatus,
@@ -123,6 +128,16 @@ export interface BatchOrdersSummary {
 export interface BatchOrdersResult {
   orders: BatchOrderDetail[];
   summary: BatchOrdersSummary;
+}
+
+export interface HarvestCalendarResult {
+  month: string;
+  batches: BatchDocument[];
+}
+
+export interface AffectedOrderRecipient {
+  _id: Types.ObjectId;
+  buyerEmail: string;
 }
 
 interface CropLookupRecord {
@@ -495,6 +510,73 @@ export async function getAllBatches(
   }
 }
 
+const CALENDAR_MONTH_PATTERN = /^(\d{4})-(0[1-9]|1[0-2])$/;
+
+function resolveCalendarMonth(month: string | undefined): {
+  monthKey: string;
+  start: Date;
+  end: Date;
+} {
+  let monthKey: string;
+
+  if (month === undefined) {
+    const now = new Date();
+    monthKey = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+  } else if (typeof month === "string" && CALENDAR_MONTH_PATTERN.test(month.trim())) {
+    monthKey = month.trim();
+  } else {
+    throw new BatchServiceError(
+      "BATCH_VALIDATION_ERROR",
+      "Query parameter 'month' must use the YYYY-MM format."
+    );
+  }
+
+  const match = CALENDAR_MONTH_PATTERN.exec(monthKey);
+  if (!match) {
+    throw new BatchServiceError(
+      "BATCH_VALIDATION_ERROR",
+      "Query parameter 'month' must use the YYYY-MM format."
+    );
+  }
+
+  const year = Number(match[1]);
+  const monthIndex = Number(match[2]) - 1;
+  if (year < 2000 || year > 2100) {
+    throw new BatchServiceError(
+      "BATCH_VALIDATION_ERROR",
+      "Query parameter 'month' must be between 2000-01 and 2100-12."
+    );
+  }
+
+  return {
+    monthKey,
+    start: new Date(Date.UTC(year, monthIndex, 1)),
+    end: new Date(Date.UTC(year, monthIndex + 1, 1)),
+  };
+}
+
+export async function getHarvestCalendar(
+  month?: string
+): Promise<HarvestCalendarResult> {
+  const { monthKey, start, end } = resolveCalendarMonth(month);
+
+  try {
+    const batches = await BatchModel.find({
+      status: "open",
+      harvestDate: { $gte: start, $lt: end },
+    })
+      .sort({ harvestDate: 1, _id: 1 })
+      .exec();
+
+    return {
+      month: monthKey,
+      batches,
+    };
+  } catch (error) {
+    throw normalizeBatchError(error);
+  }
+}
+
 export async function getBatchById(id: string): Promise<BatchDocument> {
   assertValidBatchId(id);
 
@@ -600,8 +682,10 @@ export async function updateBatchStatus(
     throw normalizeBatchError(error);
   }
 
+  const pendingNotifications: CreateNotificationInput[] = [];
+
   try {
-    return await session.withTransaction(async () => {
+    const updated = await session.withTransaction(async () => {
       const batch = await BatchModel.findById(id).session(session).exec();
       if (!batch) {
         throw batchNotFoundError();
@@ -629,12 +713,47 @@ export async function updateBatchStatus(
       }
 
       if (currentStatus === "open" && targetStatus === "dispatched") {
+        const recipients = await OrderModel.find({
+          batchId: batch._id,
+          status: "confirmed",
+        })
+          .session(session)
+          .select({ _id: 1, buyerEmail: 1 })
+          .lean<AffectedOrderRecipient[]>();
+
         await OrderModel.updateMany(
           { batchId: batch._id, status: "confirmed" },
-          { $set: { status: "dispatched" } },
+          {
+            $set: { status: "dispatched" },
+            $push: {
+              statusHistory: createStatusHistoryEntry(
+                "dispatched",
+                "Order dispatched by operator."
+              ),
+            },
+          },
           { session }
         ).exec();
+
+        for (const order of recipients) {
+          pendingNotifications.push({
+            userEmail: order.buyerEmail,
+            type: "order_dispatched",
+            title: "Order dispatched",
+            message: `Your order for ${batch.cropName} has been dispatched.`,
+            orderId: order._id,
+            batchId: batch._id,
+          });
+        }
       } else if (currentStatus === "open" && targetStatus === "cancelled") {
+        const recipients = await OrderModel.find({
+          batchId: batch._id,
+          status: "confirmed",
+        })
+          .session(session)
+          .select({ _id: 1, buyerEmail: 1 })
+          .lean<AffectedOrderRecipient[]>();
+
         await OrderModel.updateMany(
           { batchId: batch._id, status: "confirmed" },
           {
@@ -642,22 +761,69 @@ export async function updateBatchStatus(
               status: "cancelled",
               paymentStatus: "refund_pending",
             },
+            $push: {
+              statusHistory: createStatusHistoryEntry(
+                "cancelled",
+                "Batch cancelled by operator. Refund pending."
+              ),
+            },
           },
           { session }
         ).exec();
+
+        for (const order of recipients) {
+          pendingNotifications.push({
+            userEmail: order.buyerEmail,
+            type: "order_cancelled",
+            title: "Order cancelled",
+            message: `The harvest batch for ${batch.cropName} was cancelled. Your payment refund is pending.`,
+            orderId: order._id,
+            batchId: batch._id,
+          });
+        }
       } else if (
         currentStatus === "dispatched" &&
         targetStatus === "delivered"
       ) {
+        const recipients = await OrderModel.find({
+          batchId: batch._id,
+          status: "dispatched",
+        })
+          .session(session)
+          .select({ _id: 1, buyerEmail: 1 })
+          .lean<AffectedOrderRecipient[]>();
+
         await OrderModel.updateMany(
           { batchId: batch._id, status: "dispatched" },
-          { $set: { status: "delivered" } },
+          {
+            $set: { status: "delivered" },
+            $push: {
+              statusHistory: createStatusHistoryEntry(
+                "delivered",
+                "Order delivered."
+              ),
+            },
+          },
           { session }
         ).exec();
+
+        for (const order of recipients) {
+          pendingNotifications.push({
+            userEmail: order.buyerEmail,
+            type: "order_delivered",
+            title: "Order delivered",
+            message: `Your order for ${batch.cropName} has been delivered. Enjoy your harvest!`,
+            orderId: order._id,
+            batchId: batch._id,
+          });
+        }
       }
 
       return updated;
     });
+
+    await createNotifications(pendingNotifications);
+    return updated;
   } catch (error) {
     throw normalizeBatchError(error);
   } finally {

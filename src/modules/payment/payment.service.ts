@@ -1,6 +1,8 @@
 import mongoose, { Types, type QueryFilter } from "mongoose";
 import { BatchModel } from "../batch/batch.model.js";
+import { appendOrderStatusHistory } from "../order/order-history.js";
 import { OrderModel, type OrderDocument } from "../order/order.model.js";
+import { createNotification } from "../notification/notification.service.js";
 import { UserModel } from "../user/user.model.js";
 import {
   PAYMENT_STATUSES,
@@ -561,8 +563,9 @@ export async function processPaymentSuccess(
     throw normalizePaymentError(error);
   }
 
+  let result: ProcessPaymentSuccessResult;
   try {
-    return await session.withTransaction(async () => {
+    result = await session.withTransaction(async () => {
       const currentOrder = await OrderModel.findOne({
         _id: orderId,
         tranId,
@@ -640,9 +643,19 @@ export async function processPaymentSuccess(
       if (stockReduced) {
         currentOrder.status = "confirmed";
         currentOrder.paymentStatus = "paid";
+        appendOrderStatusHistory(
+          currentOrder,
+          "confirmed",
+          "Payment verified. Order confirmed."
+        );
       } else {
         currentOrder.status = "cancelled";
         currentOrder.paymentStatus = "refund_pending";
+        appendOrderStatusHistory(
+          currentOrder,
+          "cancelled",
+          "Payment received but stock was unavailable. Refund pending."
+        );
       }
 
       await currentOrder.save({ session });
@@ -666,6 +679,38 @@ export async function processPaymentSuccess(
   } finally {
     await session.endSession();
   }
+
+  if (!result.alreadyProcessed) {
+    if (result.stockReduced) {
+      await createNotification({
+        userEmail: result.order.buyerEmail,
+        type: "order_confirmed",
+        title: "Order confirmed",
+        message: `Your payment for ${result.order.quantityKg} kg of ${result.order.cropName} was successful. Your order is confirmed.`,
+        orderId: result.order._id,
+        batchId: result.order.batchId,
+      });
+      await createNotification({
+        userEmail: result.order.operatorEmail,
+        type: "new_order",
+        title: "New paid order",
+        message: `${result.order.buyerName} ordered ${result.order.quantityKg} kg of ${result.order.cropName}.`,
+        orderId: result.order._id,
+        batchId: result.order.batchId,
+      });
+    } else {
+      await createNotification({
+        userEmail: result.order.buyerEmail,
+        type: "refund_pending",
+        title: "Refund pending",
+        message: `Your payment was received, but ${result.order.cropName} is no longer available. A refund is pending.`,
+        orderId: result.order._id,
+        batchId: result.order.batchId,
+      });
+    }
+  }
+
+  return result;
 }
 
 async function processTerminalPaymentCallback(
@@ -720,8 +765,9 @@ async function processTerminalPaymentCallback(
     throw normalizePaymentError(error);
   }
 
+  let result: ProcessPaymentFailResult;
   try {
-    return await session.withTransaction(async () => {
+    result = await session.withTransaction(async () => {
       const currentOrder = await OrderModel.findOne({
         _id: orderId,
         tranId,
@@ -778,6 +824,13 @@ async function processTerminalPaymentCallback(
 
       currentOrder.status = "failed";
       currentOrder.paymentStatus = "unpaid";
+      appendOrderStatusHistory(
+        currentOrder,
+        "failed",
+        paymentStatus === "FAILED"
+          ? "Payment failed."
+          : "Payment cancelled by buyer."
+      );
       await currentOrder.save({ session });
 
       const payment = createTerminalPaymentRecord(currentOrder, paymentStatus);
@@ -794,6 +847,22 @@ async function processTerminalPaymentCallback(
   } finally {
     await session.endSession();
   }
+
+  if (!result.alreadyProcessed) {
+    const failed = paymentStatus === "FAILED";
+    await createNotification({
+      userEmail: result.order.buyerEmail,
+      type: failed ? "payment_failed" : "payment_cancelled",
+      title: failed ? "Payment failed" : "Payment cancelled",
+      message: failed
+        ? `Your payment for ${result.order.cropName} failed. You can retry payment from your orders page.`
+        : `Your payment for ${result.order.cropName} was cancelled. You can retry payment from your orders page.`,
+      orderId: result.order._id,
+      batchId: result.order.batchId,
+    });
+  }
+
+  return result;
 }
 
 export async function processPaymentFail(

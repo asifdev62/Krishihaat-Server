@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "seed": "tsx src/scripts/seed.ts",
-    "test": "node --import tsx --import ./tests/test-env.ts --test tests/env.test.ts tests/order-payment.test.ts tests/payment-success.test.ts tests/payment-fail.test.ts tests/payment-cancel.test.ts tests/payment-history.test.ts tests/payment-admin.test.ts tests/operator.test.ts tests/operator-batch-creation.test.ts tests/batch-lifecycle.test.ts tests/crop.test.ts tests/crop-migration-dry-run.test.ts tests/admin.test.ts tests/crop-delete.test.ts tests/cors.test.ts tests/ai-assistant.test.ts",
+    "test": "node --import tsx --import ./tests/test-env.ts --test tests/env.test.ts tests/order-payment.test.ts tests/payment-success.test.ts tests/payment-fail.test.ts tests/payment-cancel.test.ts tests/payment-history.test.ts tests/payment-admin.test.ts tests/operator.test.ts tests/operator-batch-creation.test.ts tests/batch-lifecycle.test.ts tests/crop.test.ts tests/crop-migration-dry-run.test.ts tests/admin.test.ts tests/crop-delete.test.ts tests/cors.test.ts tests/ai-assistant.test.ts tests/sprint-features.test.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc",
     "start": "node dist/server.js"

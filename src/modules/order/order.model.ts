@@ -26,6 +26,12 @@ export const PAYMENT_STATUSES = [
 
 export type PaymentStatus = (typeof PAYMENT_STATUSES)[number];
 
+export interface OrderStatusHistoryEntry {
+  status: OrderStatus;
+  changedAt: Date;
+  note?: string;
+}
+
 export interface Order {
   batchId: Types.ObjectId;
   batchTitle: string;
@@ -46,10 +52,36 @@ export interface Order {
   status: OrderStatus;
   paymentStatus: PaymentStatus;
   tranId: string;
+  statusHistory?: OrderStatusHistoryEntry[];
   createdAt: Date;
 }
 
 export type OrderDocument = HydratedDocument<Order>;
+
+const orderStatusHistorySchema = new Schema<OrderStatusHistoryEntry>(
+  {
+    status: {
+      type: String,
+      enum: {
+        values: ORDER_STATUSES,
+        message:
+          "Status history value must be one of: pending, confirmed, dispatched, delivered, failed, cancelled.",
+      },
+      required: true,
+    },
+    changedAt: {
+      type: Date,
+      default: Date.now,
+      required: true,
+    },
+    note: {
+      type: String,
+      trim: true,
+      maxlength: [300, "Status note cannot exceed 300 characters."],
+    },
+  },
+  { _id: false }
+);
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -226,6 +258,10 @@ export const orderSchema = new Schema<Order>(
           "Transaction ID cannot exceed 30 characters, except recognized legacy order identifiers.",
       },
       unique: true,
+    },
+    statusHistory: {
+      type: [orderStatusHistorySchema],
+      default: [],
     },
   },
   {
