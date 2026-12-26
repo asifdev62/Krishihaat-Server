@@ -436,7 +436,13 @@ export async function getHarvestCalendar(
     }
 
     const calendar = await getHarvestCalendarService(month);
-    const batches = await attachRatingsToBatches(calendar.batches);
+    const batches = (await attachRatingsToBatches(calendar.batches)).map(
+      (batch) => ({
+        ...batch,
+        isSoldOut:
+          typeof batch.availableKg === "number" && batch.availableKg <= 0,
+      })
+    );
 
     res.status(200).json({
       success: true,

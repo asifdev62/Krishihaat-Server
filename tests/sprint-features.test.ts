@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { after, afterEach, beforeEach, test } from "node:test";
+import type { NextFunction, Request, Response } from "express";
 import { Types } from "mongoose";
 import { env } from "../src/config/env.js";
+import {
+  getHarvestCalendar as getHarvestCalendarController,
+} from "../src/modules/batch/batch.controller.js";
 import { BatchModel } from "../src/modules/batch/batch.model.js";
 import { getHarvestCalendar } from "../src/modules/batch/batch.service.js";
 import {
@@ -658,4 +662,179 @@ test("getHarvestCalendar validates month format and queries open batches in rang
   const harvestDate = capturedQuery?.harvestDate as { $gte: Date; $lt: Date };
   assert.equal(harvestDate.$gte.toISOString(), "2030-06-01T00:00:00.000Z");
   assert.equal(harvestDate.$lt.toISOString(), "2030-07-01T00:00:00.000Z");
+});
+
+test("getHarvestCalendar excludes past harvest dates from the current month", async () => {
+  const before = new Date();
+  const monthKey = `${before.getUTCFullYear()}-${String(
+    before.getUTCMonth() + 1
+  ).padStart(2, "0")}`;
+  const monthStart = new Date(
+    Date.UTC(before.getUTCFullYear(), before.getUTCMonth(), 1)
+  );
+  const nextMonthStart = new Date(
+    Date.UTC(before.getUTCFullYear(), before.getUTCMonth() + 1, 1)
+  );
+
+  let capturedQuery: Record<string, unknown> | null = null;
+  patchMethod(
+    BatchModel,
+    "find",
+    ((query: Record<string, unknown>) => {
+      capturedQuery = query;
+      const chain = {
+        sort() {
+          return chain;
+        },
+        async exec() {
+          return [];
+        },
+      };
+      return chain;
+    }) as never
+  );
+
+  const result = await getHarvestCalendar(monthKey);
+  const after = new Date();
+
+  assert.equal(result.month, monthKey);
+  assert.deepEqual(result.batches, []);
+  assert.equal(capturedQuery?.status, "open");
+  assert.equal("availableKg" in (capturedQuery ?? {}), false);
+
+  const harvestDate = capturedQuery?.harvestDate as { $gte: Date; $lt: Date };
+  assert.ok(harvestDate.$gte instanceof Date);
+  assert.ok(harvestDate.$gte.getTime() >= before.getTime());
+  assert.ok(harvestDate.$gte.getTime() <= after.getTime());
+  assert.ok(harvestDate.$gte.getTime() >= monthStart.getTime());
+  assert.equal(harvestDate.$lt.getTime(), nextMonthStart.getTime());
+});
+
+test("getHarvestCalendar returns no batches for a completed past month without querying", async () => {
+  const now = new Date();
+  const pastMonth = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1)
+  );
+  const pastMonthKey = `${pastMonth.getUTCFullYear()}-${String(
+    pastMonth.getUTCMonth() + 1
+  ).padStart(2, "0")}`;
+
+  let findCalled = false;
+  patchMethod(
+    BatchModel,
+    "find",
+    (() => {
+      findCalled = true;
+      throw new Error("Past months should not query the database.");
+    }) as never
+  );
+
+  const result = await getHarvestCalendar(pastMonthKey);
+  assert.deepEqual(result, { month: pastMonthKey, batches: [] });
+  assert.equal(findCalled, false);
+});
+
+test("harvest calendar controller preserves sold-out batches and flags isSoldOut", async () => {
+  const now = new Date();
+  const monthKey = `${now.getUTCFullYear()}-${String(
+    now.getUTCMonth() + 1
+  ).padStart(2, "0")}`;
+  const futureHarvestDate = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+  const soldOutId = new Types.ObjectId();
+  const inStockId = new Types.ObjectId();
+  const fakeBatches = [
+    {
+      _id: soldOutId,
+      title: "Sold Out Mango",
+      availableKg: 0,
+      totalKg: 100,
+      harvestDate: futureHarvestDate,
+      status: "open",
+    },
+    {
+      _id: inStockId,
+      title: "In Stock Mango",
+      availableKg: 25,
+      totalKg: 100,
+      harvestDate: futureHarvestDate,
+      status: "open",
+    },
+  ];
+
+  let capturedQuery: Record<string, unknown> | null = null;
+  patchMethod(
+    BatchModel,
+    "find",
+    ((query: Record<string, unknown>) => {
+      capturedQuery = query;
+      const chain = {
+        sort() {
+          return chain;
+        },
+        async exec() {
+          return fakeBatches;
+        },
+      };
+      return chain;
+    }) as never
+  );
+
+  let statusCode = 0;
+  let payload: unknown;
+  const res = {
+    status(code: number) {
+      statusCode = code;
+      return res;
+    },
+    json(body: unknown) {
+      payload = body;
+      return res;
+    },
+  } as unknown as Response;
+  let nextError: unknown;
+  const next = ((error?: unknown) => {
+    nextError = error;
+  }) as NextFunction;
+
+  await getHarvestCalendarController(
+    { query: { month: monthKey } } as unknown as Request,
+    res,
+    next
+  );
+
+  assert.equal(nextError, undefined);
+  assert.equal(statusCode, 200);
+
+  const typedPayload = payload as {
+    success: boolean;
+    message: string;
+    data: { month: string; batches: Array<Record<string, unknown>> };
+  };
+  assert.equal(typedPayload.success, true);
+  assert.equal(
+    typedPayload.message,
+    "Harvest calendar retrieved successfully."
+  );
+  assert.equal(typedPayload.data.month, monthKey);
+  assert.equal(typedPayload.data.batches.length, 2);
+
+  const soldOut = typedPayload.data.batches.find(
+    (batch) => String(batch._id) === soldOutId.toString()
+  );
+  const inStock = typedPayload.data.batches.find(
+    (batch) => String(batch._id) === inStockId.toString()
+  );
+
+  assert.ok(soldOut);
+  assert.ok(inStock);
+  assert.equal(soldOut.availableKg, 0);
+  assert.equal(soldOut.totalKg, 100);
+  assert.equal(soldOut.isSoldOut, true);
+  assert.equal(soldOut.averageRating, 0);
+  assert.equal(soldOut.totalReviews, 0);
+  assert.equal(inStock.availableKg, 25);
+  assert.equal(inStock.isSoldOut, false);
+
+  assert.equal(capturedQuery?.status, "open");
+  assert.equal("availableKg" in (capturedQuery ?? {}), false);
 });

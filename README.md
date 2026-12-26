@@ -4,7 +4,7 @@ The KrishiHaat backend is a Node.js, Express 5, TypeScript, and MongoDB REST API
 
 - **Backend repository:** [https://github.com/asifdev62/Krishihaat-Server](https://github.com/asifdev62/Krishihaat-Server)
 - **Frontend repository:** [https://github.com/asifdev62/Krishihaat-Client](https://github.com/asifdev62/Krishihaat-Client)
-- **Live API URL:** `https://your-api-url.example` *(replace with your deployed API origin before submission — see [Deployment Notes](#deployment-notes))*
+- **Live API URL:** `https://krishihaat-server-mauve.vercel.app`
 
 > **Documentation scope:** This README documents the backend API server. Frontend pages, UI guards, and browser environment variables are documented in the frontend repository README. Never commit `.env` files or real credentials.
 
@@ -290,10 +290,10 @@ Ownership is enforced in services, not just in controllers:
 | Method | Path | Access | Description |
 | --- | --- | --- | --- |
 | `GET` | `/api/batches` | Public | Lists **open** batches (including sold-out open batches). Query: `search` (title/crop name), `category`, `district`, `available=true|false`, `sort=price-asc|price-desc|harvest-soon`, `page` (default `1`), `limit` (default `9`). Returns `{ batches, total, page, totalPages, limit }`. Invalid filters return `400`. |
-| `GET` | `/api/batches/calendar` | Public | Harvest calendar for open batches. Optional query `month=YYYY-MM` (between `2000-01` and `2100-12`, defaults to the current UTC month). Returns the month key plus batches decorated with `averageRating` and `totalReviews`. |
+| `GET` | `/api/batches/calendar` | Public | Harvest calendar for open batches, including sold-out open batches. Optional query `month=YYYY-MM` (between `2000-01` and `2100-12`, defaults to the current UTC month). Past harvest dates are excluded from the current month's results, and past months return an empty batch list. Returns the month key plus batches decorated with `averageRating`, `totalReviews`, and `isSoldOut` (`true` when `availableKg` is `0`). |
 | `GET` | `/api/batches/:id` | Public | Get one batch by ObjectId regardless of status, decorated with `averageRating` and `totalReviews`. |
-| `POST` | `/api/batches` | Verified operator | Create a batch. Body: `cropId`, `title`, `description`, `image`, `district`, `harvestDate`, `totalKg`, `pricePerKg`, `minOrderKg`, `deliveryCharge`. Crop must exist and be active. Operator name/email/farm name, `cropName`, `category`, `status: "open"`, and `availableKg` are derived server-side. |
-| `PATCH` | `/api/batches/:id` | Verified operator, owner | Update an open batch. Mutable fields: `title`, `description`, `image`, `district`, `harvestDate`, `totalKg`, `pricePerKg`, `minOrderKg`, `deliveryCharge`. `totalKg` cannot be less than the quantity already sold; `availableKg` is recalculated from sold quantity. Non-open batches return `409`. |
+| `POST` | `/api/batches` | Verified operator | Create a batch. Body: `cropId`, `title`, `description`, `image`, `district`, `harvestDate`, `totalKg`, `pricePerKg`, `minOrderKg`, `deliveryCharge`. Crop must exist and be active. `harvestDate` must be a valid future date. Operator name/email/farm name, `cropName`, `category`, `status: "open"`, and `availableKg` are derived server-side. |
+| `PATCH` | `/api/batches/:id` | Verified operator, owner | Update an open batch. Mutable fields: `title`, `description`, `image`, `district`, `harvestDate`, `totalKg`, `pricePerKg`, `minOrderKg`, `deliveryCharge`. `harvestDate` must be a valid future date. `totalKg` cannot be less than the quantity already sold; `availableKg` is recalculated from sold quantity. Non-open batches return `409`. |
 | `DELETE` | `/api/batches/:id` | Verified operator, owner | Delete an open batch only if it has no confirmed orders. Executed in a transaction. |
 | `PATCH` | `/api/batches/:id/status` | Verified operator, owner | Body: `{ status }`. Allowed transitions: `open → dispatched`, `open → cancelled`, `dispatched → delivered`. Runs in a transaction and cascades order statuses: confirmed → dispatched, confirmed → cancelled with `refund_pending`, or dispatched → delivered. |
 | `GET` | `/api/batches/:id/orders` | Verified operator, owner | Returns orders for the batch and a summary: total orders, paid kilograms sold, remaining kilograms, and revenue from `VALID` payments. |
@@ -677,7 +677,7 @@ Operational security notes:
   - Backend → Gemini API (if AI is enabled)
   - Browser/frontend → backend API (`NEXT_PUBLIC_API_URL`)
   - SSLCommerz sandbox checkout flow → deployed backend callback URLs
-- **Submission data**: run `npm run seed` against the deployed shared database (with `MONGODB_URL` pointing to production) or create and verify the accounts manually, then confirm the demo admin/operator/buyer logins work on the live site. Replace the placeholder live frontend/API URLs in both READMEs with the real deployed URLs before submission; do not invent URLs or commit secrets.
+- **Submission data**: run `npm run seed` against the deployed shared database (with `MONGODB_URL` pointing to production) or create and verify the accounts manually, then confirm the demo admin/operator/buyer logins work on the live site. Ensure the live frontend/API URLs in both READMEs match the deployed origins (the backend live API URL above is set to the deployed origin); do not invent URLs or commit secrets.
 - **Database**: use MongoDB Atlas or a replica set for transactions; configure backups, monitoring, and least-privilege database users.
 - **First admin**: run `npm run seed` against the deployed database (override `SEED_ADMIN_EMAIL` / `SEED_ADMIN_PASSWORD` for production) or promote an account in the shared `user` collection after deployment.
 - **Scaling**: the Harvest Assistant rate limit is stored in memory per process. With multiple backend instances, requests can exceed the per-process limit; use sticky sessions or replace it with a shared store if strict global limits are required.
@@ -692,7 +692,7 @@ Operational security notes:
 - **Seed script is manual**: `npm run seed` populates demo data on demand and is never run automatically at startup; production deployments should override the default demo passwords with `SEED_*` variables or change them after seeding.
 - **No automatic refund execution**: cancelled batches and stock-unavailable payments are marked `refund_pending`; an SSLCommerz refund API workflow is not implemented.
 - **No payment IPN/webhook signature endpoint beyond browser callbacks**: current callbacks are validated through gateway APIs, and automated refunds/reconciliation jobs are not present.
-- **No email/notification service**, password reset, or user account management endpoints in this backend.
+- **Notifications are in-app plus best-effort email**: authenticated users can list, mark-read, and mark-all-read in-app notifications through `/api/notifications`. Transactional notification emails are sent through Resend only when `RESEND_API_KEY` is configured (from `NOTIFICATION_FROM_EMAIL` or the default sender); email is optional and delivery failures never break the triggering operation. Password reset and broader user account-management endpoints are not implemented in this backend.
 - **No order-level logistics tracking**: dispatch/delivery state is driven by batch status transitions; there is no courier integration or per-order delivery workflow.
 - **AI assistant**: stateless conversation, 30-batch context cap, 20-second provider timeout, in-memory rate limiting, and no streaming; live Gemini responses are not verified by automated tests.
 - **Messaging/queue infrastructure**: payment, batch, and admin operations run synchronously in HTTP requests; there is no background job queue.

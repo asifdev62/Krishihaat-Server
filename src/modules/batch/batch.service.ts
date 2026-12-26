@@ -257,6 +257,32 @@ function parseCropId(value: unknown): Types.ObjectId {
   throw new BatchServiceError("CROP_INVALID_ID", "Invalid crop ID.");
 }
 
+function parseFutureHarvestDate(value: unknown): Date {
+  let parsed: Date | null = null;
+
+  if (value instanceof Date) {
+    parsed = value;
+  } else if (typeof value === "string" && value.trim().length > 0) {
+    parsed = new Date(value.trim());
+  }
+
+  if (
+    !parsed ||
+    Number.isNaN(parsed.getTime()) ||
+    parsed.getTime() <= Date.now()
+  ) {
+    throw new BatchServiceError(
+      "BATCH_VALIDATION_ERROR",
+      "Batch validation failed.",
+      {
+        harvestDate: "Harvest date must be a valid future date.",
+      }
+    );
+  }
+
+  return parsed;
+}
+
 function batchNotFoundError(): BatchServiceError {
   return new BatchServiceError("BATCH_NOT_FOUND", "Batch not found.");
 }
@@ -344,6 +370,7 @@ export async function createBatch(
   }
 
   const cropId = parseCropId(input.cropId);
+  const harvestDate = parseFutureHarvestDate(input.harvestDate);
 
   try {
     const crop = await CropModel.findById(cropId)
@@ -371,7 +398,7 @@ export async function createBatch(
       description: input.description,
       image: input.image,
       district: input.district,
-      harvestDate: input.harvestDate,
+      harvestDate,
       totalKg: input.totalKg,
       pricePerKg: input.pricePerKg,
       minOrderKg: input.minOrderKg,
@@ -559,11 +586,20 @@ export async function getHarvestCalendar(
   month?: string
 ): Promise<HarvestCalendarResult> {
   const { monthKey, start, end } = resolveCalendarMonth(month);
+  const now = new Date();
+  const rangeStart = start.getTime() > now.getTime() ? start : now;
+
+  if (rangeStart.getTime() >= end.getTime()) {
+    return {
+      month: monthKey,
+      batches: [],
+    };
+  }
 
   try {
     const batches = await BatchModel.find({
       status: "open",
-      harvestDate: { $gte: start, $lt: end },
+      harvestDate: { $gte: rangeStart, $lt: end },
     })
       .sort({ harvestDate: 1, _id: 1 })
       .exec();
@@ -603,6 +639,12 @@ export async function updateBatch(
     throw new BatchServiceError(
       "BATCH_VALIDATION_ERROR",
       "No valid fields were provided for update."
+    );
+  }
+
+  if (sanitizedInput.harvestDate !== undefined) {
+    sanitizedInput.harvestDate = parseFutureHarvestDate(
+      sanitizedInput.harvestDate
     );
   }
 

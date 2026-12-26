@@ -8,6 +8,7 @@ import {
   createBatch,
   getAllBatches,
   getBatchById,
+  updateBatch,
 } from "../src/modules/batch/batch.controller.js";
 import { BatchModel } from "../src/modules/batch/batch.model.js";
 import { getCropById } from "../src/modules/crop/crop.controller.js";
@@ -457,6 +458,47 @@ function getNextHttpError(result: JsonResult): {
   return result.nextError as { status: number; message: string };
 }
 
+function installUpdatableBatchLookup(): void {
+  patchMethod(
+    BatchModel,
+    "findById",
+    ((id: unknown) => ({
+      async exec() {
+        const index = batches.findIndex(
+          (record) => record._id.toString() === String(id)
+        );
+        if (index === -1) {
+          return null;
+        }
+
+        const state: FakeBatch = { ...batches[index] };
+        const document = {
+          ...state,
+          set(changes: Record<string, unknown>) {
+            Object.assign(state, changes);
+            Object.assign(document, changes);
+            return document;
+          },
+          async save() {
+            const currentIndex = batches.findIndex(
+              (record) => record._id.toString() === String(state._id)
+            );
+            if (currentIndex >= 0) {
+              batches[currentIndex] = { ...state };
+            }
+            return document;
+          },
+          toObject() {
+            return { ...state };
+          },
+        };
+
+        return document;
+      },
+    })) as never
+  );
+}
+
 beforeEach(() => {
   users = [];
   crops = [];
@@ -798,6 +840,132 @@ test("create batch rejects unauthenticated, non-operator and unverified operator
   assert.equal(databaseError.message, "Only verified operators can perform this action.");
   assert.equal(batches.length, 0);
   assert.equal(cropLookupCalls.length, 0);
+});
+
+test("create batch rejects missing, invalid, past and current harvest dates before saving", async () => {
+  const { operatorId, cropId } = seedData();
+  const missingHarvestDateBody = createBatchBody(cropId);
+  delete missingHarvestDateBody.harvestDate;
+
+  const invalidHarvestDates: unknown[] = [
+    missingHarvestDateBody.harvestDate,
+    null,
+    "",
+    "   ",
+    "not-a-date",
+    "2030-13-40T00:00:00.000Z",
+    new Date("invalid"),
+    new Date("2020-01-01T00:00:00.000Z"),
+    "2020-01-01T00:00:00.000Z",
+    new Date(),
+    1893456000000,
+    [],
+    {},
+  ];
+
+  for (const harvestDate of invalidHarvestDates) {
+    const result = await callHandler(
+      createBatch,
+      createVerifiedOperatorRequest(operatorId, {
+        ...createBatchBody(cropId),
+        harvestDate,
+      })
+    );
+
+    const error = getNextHttpError(result);
+    assert.equal(error.status, 400);
+    assert.equal(error.message, "Batch validation failed.");
+    assert.equal(batches.length, 0);
+    assert.equal(cropLookupCalls.length, 0);
+  }
+});
+
+test("update batch rejects invalid, past and current harvest dates without changing the batch", async () => {
+  const { operatorId, cropId } = seedData();
+  const created = await callHandler(
+    createBatch,
+    createVerifiedOperatorRequest(operatorId, createBatchBody(cropId))
+  );
+  const createdPayload = created.payload as {
+    data: { _id: Types.ObjectId };
+  };
+  const batchId = createdPayload.data._id.toString();
+  const originalHarvestDate = "2030-06-10T00:00:00.000Z";
+
+  installUpdatableBatchLookup();
+
+  const invalidHarvestDates: unknown[] = [
+    null,
+    "",
+    "not-a-date",
+    "2030-13-40T00:00:00.000Z",
+    new Date("invalid"),
+    new Date("2020-01-01T00:00:00.000Z"),
+    "2020-01-01T00:00:00.000Z",
+    new Date(),
+    1893456000000,
+  ];
+
+  for (const harvestDate of invalidHarvestDates) {
+    const result = await callHandler(
+      updateBatch,
+      createVerifiedOperatorRequest(
+        operatorId,
+        { harvestDate },
+        { params: { id: batchId } }
+      )
+    );
+
+    const error = getNextHttpError(result);
+    assert.equal(error.status, 400);
+    assert.equal(error.message, "Batch validation failed.");
+    assert.equal(batches.length, 1);
+    assert.equal(
+      (batches[0].harvestDate as Date).toISOString(),
+      originalHarvestDate
+    );
+  }
+});
+
+test("update batch accepts a valid future harvest date", async () => {
+  const { operatorId, cropId } = seedData();
+  const created = await callHandler(
+    createBatch,
+    createVerifiedOperatorRequest(operatorId, createBatchBody(cropId))
+  );
+  const createdPayload = created.payload as {
+    data: { _id: Types.ObjectId };
+  };
+  const batchId = createdPayload.data._id.toString();
+
+  installUpdatableBatchLookup();
+
+  const result = await callHandler(
+    updateBatch,
+    createVerifiedOperatorRequest(
+      operatorId,
+      { harvestDate: "2031-01-15T00:00:00.000Z" },
+      { params: { id: batchId } }
+    )
+  );
+
+  assert.equal(result.nextError, undefined);
+  assert.equal(result.status, 200);
+  const payload = result.payload as {
+    success: boolean;
+    message: string;
+    data: { harvestDate: Date };
+  };
+  assert.equal(payload.success, true);
+  assert.equal(payload.message, "Batch updated successfully.");
+  assert.equal(
+    payload.data.harvestDate.toISOString(),
+    "2031-01-15T00:00:00.000Z"
+  );
+  assert.equal(
+    (batches[0].harvestDate as Date).toISOString(),
+    "2031-01-15T00:00:00.000Z"
+  );
 });
 
 test("POST /api/batches is protected by authentication and verified-operator middleware", () => {
